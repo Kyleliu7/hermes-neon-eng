@@ -1,0 +1,337 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Hermes harness for Gemini 4 Neon: one `hermes chat` process per task.
+
+The `task_env` plugin runs Hermes's terminal (and so its file tools) in the task
+container through the local relay. The task's MCP servers are reached through
+the same relay. Instruction text comes from `prompts.py`, and the final answer
+passes through `checks.py` before it is returned.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import tempfile
+from typing import Any
+
+import checks
+import prompts
+import taskbridge
+
+HERE = pathlib.Path(__file__).resolve().parent
+HERMES = "/opt/harness/venv/bin/hermes"
+# hermes's own default turn cap: the task's time limit is what ends a run
+MAX_TURNS = 500
+# hermes is told to wrap up this long before the limit
+BUDGET_MARGIN_SEC = 600
+STOP_BEFORE_SEC = 60
+# Gemini is reached through the gateway's OpenAI Chat Completions endpoint
+# (MODEL_BASE_URL). hermes keeps each tool call's Gemini thought signature
+# (`extra_content`) and sends it back on its own, so no patch is needed.
+PROVIDER = "task-model"
+KEY_ENV = "TASK_MODEL_API_KEY"
+# Gemini takes `high` at most (the gateway default); REASONING_EFFORT overrides.
+DEFAULT_EFFORT = "high"
+# Model window pinned in config only when CONTEXT_LENGTH is set; otherwise hermes
+# looks it up (and falls back to a cautious guess for an unknown model).
+CONTEXT_ENV = "CONTEXT_LENGTH"
+# side calls (the compressor's summary) may think silently for minutes
+AUX_TIMEOUT_SEC = 1800
+# model calls: request timeout, and how long a stream may stay silent
+REQUEST_TIMEOUT_SEC = 3600
+STREAM_IDLE_SEC = 1800
+TIMEOUTS = {
+    "request_timeout_seconds": REQUEST_TIMEOUT_SEC,
+    "stale_timeout_seconds": STREAM_IDLE_SEC,
+}
+TIMEOUT_ENV = {
+    "HERMES_API_TIMEOUT": str(REQUEST_TIMEOUT_SEC),
+    "HERMES_STREAM_STALE_TIMEOUT": str(STREAM_IDLE_SEC),
+    "HERMES_API_CALL_STALE_TIMEOUT": str(STREAM_IDLE_SEC),
+    "HERMES_STREAM_READ_TIMEOUT": str(STREAM_IDLE_SEC),
+}
+# turns a delegated subagent may take (hermes's default is 250)
+DELEGATE_MAX_ITERATIONS = 50
+# Toolsets switched off: they need the internet, a display or a person, keep
+# state between runs, or are not needed for one task in a container.
+DISABLED_TOOLSETS = [
+    "web",
+    "search",
+    "x_search",
+    "browser",
+    "vision",
+    "video",
+    "image_gen",
+    "video_gen",
+    "tts",
+    "memory",
+    "session_search",
+    "cronjob",
+    "clarify",
+    "code_execution",
+    "computer_use",
+    "kanban",
+    "connections",
+]
+# Environment names hermes would use to pick a provider by itself.
+HIDDEN_ENV_PREFIXES = (
+    "OPENAI_",
+    "MODEL_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_",
+)
+
+
+def reasoning_effort() -> str:
+  """Returns the reasoning level hermes asks the model for."""
+  return os.environ.get("REASONING_EFFORT") or DEFAULT_EFFORT
+
+
+def run_budget(left: float) -> int:
+  """Computes the time budget in seconds passed to Hermes.
+
+  Hermes emits a wrap-up notice at 80% of `--run-budget`. Dividing the desired
+  wrap-up time by 0.8 triggers that notice `BUDGET_MARGIN_SEC` (or 40% of
+  remaining time on short tasks) before the deadline, ahead of `run_process`
+  stopping Hermes at `STOP_BEFORE_SEC`.
+
+  Args:
+    left: Remaining task time in seconds.
+
+  Returns:
+    The time budget in seconds (at least 1).
+  """
+  wrap_up = taskbridge.time_share(left, BUDGET_MARGIN_SEC, fraction=0.4)
+  return max(1, int(wrap_up / 0.8))
+
+
+def model_config() -> dict[str, Any]:
+  """Returns the `model` and `providers` entries of `config.yaml`."""
+  model: dict[str, Any] = {
+      "default": os.environ["MODEL_NAME"],
+      "provider": PROVIDER,
+  }
+  context = taskbridge.positive_int(os.environ.get(CONTEXT_ENV), 0)
+  if context:
+    model["context_length"] = context
+  entry = {
+      "base_url": os.environ["MODEL_BASE_URL"],
+      "key_env": KEY_ENV,
+      "api_mode": "chat_completions",
+      **TIMEOUTS,
+  }
+  return {"model": model, "providers": {PROVIDER: entry}}
+
+
+def summary_route() -> dict[str, Any]:
+  """Returns the `auxiliary.compression` entry (context-compaction summaries)."""
+  route = {
+      "provider": "custom",
+      "model": os.environ["MODEL_NAME"],
+      "base_url": os.environ["MODEL_BASE_URL"],
+      "key_env": KEY_ENV,
+      "timeout": AUX_TIMEOUT_SEC,
+      "no_progress_timeout": AUX_TIMEOUT_SEC,
+  }
+  context = taskbridge.positive_int(os.environ.get(CONTEXT_ENV), 0)
+  if context:
+    route["context_length"] = context
+  return route
+
+
+def hermes_config(
+    session: taskbridge.Session, relay: taskbridge.Relay
+) -> dict[str, Any]:
+  """Builds the Hermes `config.yaml` dictionary for a task session.
+
+  Args:
+    session: The active task session.
+    relay: The local HTTP relay for the task container.
+
+  Returns:
+    The configuration dictionary to serialize as `config.yaml`.
+  """
+  return {
+      **model_config(),
+      "toolsets": ["hermes-cli"],
+      "agent": {
+          "max_turns": MAX_TURNS,
+          "disabled_toolsets": DISABLED_TOOLSETS,
+          "reasoning_effort": reasoning_effort(),
+      },
+      "memory": {"memory_enabled": False, "user_profile_enabled": False},
+      "compression": {"enabled": True, "threshold": 0.85},
+      "terminal": {"backend": "task", "cwd": session.workdir, "timeout": 180},
+      "delegation": {"max_iterations": DELEGATE_MAX_ITERATIONS},
+      "checkpoints": {"enabled": False},
+      "auxiliary": {
+          "title_generation": {"enabled": False},
+          "compression": summary_route(),
+          "vision": {"timeout": AUX_TIMEOUT_SEC},
+      },
+      "curator": {"enabled": False},
+      "security": {"allow_lazy_installs": False},
+      "updates": {"check": False},
+      "plugins": {"enabled": ["task_env"]},
+      "mcp_servers": {
+          s["name"]: {"url": relay.mcp_url(s["name"])}
+          for s in session.mcp_servers
+      },
+  }
+
+
+class Events:
+  """Collects Hermes stream-json events and tracks the latest response text.
+
+  The text emitted after the last tool call is stored as the session's final
+  message so far, so a cancelled task or an early exit still has an answer. The
+  `result` event holds the final answer and token counts.
+  """
+
+  def __init__(self, session: taskbridge.Session):
+    self.session, self.result, self.tail = session, {}, []
+
+  async def on_line(self, line: bytes) -> None:
+    """Processes one line of stream-json output from Hermes."""
+    try:
+      event = json.loads(line)
+    except ValueError:
+      return
+    kind = event.get("type") if isinstance(event, dict) else None
+    if kind == "result":
+      self.result = event
+    elif kind in ("tool_use", "tool_result"):
+      self.tail = []
+    elif kind == "text" and isinstance(event.get("text"), str):
+      self.tail.append(event["text"])
+      self.session.final_message = (
+          "".join(self.tail).strip() or self.session.final_message
+      )
+
+  @property
+  def answer(self) -> str:
+    """Returns the final answer text from the result event."""
+    text = self.result.get("text")
+    return text.strip() if isinstance(text, str) else ""
+
+
+def hermes_env(
+    relay: taskbridge.Relay, home: pathlib.Path, workdir: str
+) -> dict[str, str]:
+  """Builds the environment of the `hermes` process.
+
+  Hermes gets the model key only as `KEY_ENV`, so it cannot pick a provider on
+  its own from OPENAI_*, ANTHROPIC_*, GEMINI_* or similar variables.
+  """
+  env = {
+      k: v
+      for k, v in relay.env().items()
+      if not k.startswith(HIDDEN_ENV_PREFIXES)
+  }
+  env.update(
+      {KEY_ENV: os.environ.get("MODEL_API_KEY", "")},
+      **TIMEOUT_ENV,
+      HERMES_HOME=str(home),
+      TERMINAL_ENV="task",
+      TERMINAL_CWD=workdir,
+      TASK_WORKDIR=workdir,
+      TASKBRIDGE_DIR=str(HERE),
+      NO_COLOR="1",
+      TERM="dumb",
+  )
+  return env
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Runs Hermes on the task session and returns the final answer.
+
+  Args:
+    session: The active task session.
+
+  Returns:
+    The final message produced by Hermes, after `checks.final_answer`.
+  """
+  with tempfile.TemporaryDirectory(
+      prefix="hermes-", ignore_cleanup_errors=True
+  ) as scratch:
+    home = pathlib.Path(scratch)
+    shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
+    # hermes saves long command output to a local file and points the model at
+    # it, but the model's file tools read the task container. A file at that
+    # directory's path turns this off.
+    (home / "cache").mkdir()
+    (home / "cache" / "terminal-output").touch()
+    query = home / "task.md"
+    query.write_text(prompts.build_instruction(session.instruction))
+    async with taskbridge.Relay(session) as relay:
+      # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+      (home / "config.yaml").write_text(
+          json.dumps(hermes_config(session, relay), indent=2)
+      )
+      argv = [
+          HERMES,
+          "--yolo",
+          "chat",
+          "--query-file",
+          str(query),
+          "--format",
+          "stream-json",
+          "--model",
+          os.environ["MODEL_NAME"],
+          "--provider",
+          PROVIDER,
+          "--ignore-rules",
+          "--source",
+          "tool",
+      ]
+      left = session.time_left()
+      if left is not None:
+        argv += ["--run-budget", str(run_budget(left))]
+      events = Events(session)
+      done = await taskbridge.run_process(
+          argv,
+          session,
+          env=hermes_env(relay, home, session.workdir),
+          cwd=str(home),
+          on_line=events.on_line,
+          stop_before_sec=STOP_BEFORE_SEC,
+          log_prefix="hermes: ",
+      )
+  tokens = events.result.get("tokens")
+  if isinstance(tokens, dict) and tokens:
+    n = {k: v for k, v in tokens.items() if isinstance(v, int)}
+    # input_tokens counts cached prompt tokens too
+    read = n.get("cache_read", 0)
+    await session.usage(
+        os.environ["MODEL_NAME"],
+        cache_read_tokens=read,
+        output_tokens=n.get("output", 0),
+        input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
+    )
+  answer, warnings = checks.final_answer(
+      events.answer or session.final_message,
+      f"hermes exited with code {done.code} without a final answer.",
+  )
+  for warning in warnings:
+    await session.log(f"check: {warning}")
+  return answer
+
+
+if __name__ == "__main__":
+  taskbridge.run(solve)
