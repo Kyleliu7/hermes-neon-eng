@@ -22,11 +22,13 @@ passes through `checks.py` before it is returned.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
 import shutil
 import tempfile
+import time
 from typing import Any
 
 import checks
@@ -40,6 +42,12 @@ MAX_TURNS = 500
 # hermes is told to wrap up this long before the limit
 BUDGET_MARGIN_SEC = 600
 STOP_BEFORE_SEC = 60
+# a startup crash is retried once, after a short pause
+STARTUP_ATTEMPTS = 2
+RETRY_BACKOFF_SEC = 1.5
+# deliverable check needs this much time left; a repair turn needs more
+GATE_MIN_SEC = 180
+FIX_MIN_SEC = 300
 # Gemini is reached through the gateway's OpenAI Chat Completions endpoint
 # (MODEL_BASE_URL). hermes keeps each tool call's Gemini thought signature
 # (`extra_content`) and sends it back on its own, so no patch is needed.
@@ -205,7 +213,7 @@ class Events:
   """
 
   def __init__(self, session: taskbridge.Session):
-    self.session, self.result, self.tail = session, {}, []
+    self.session, self.result, self.tail, self.count = session, {}, [], 0
 
   async def on_line(self, line: bytes) -> None:
     """Processes one line of stream-json output from Hermes."""
@@ -214,6 +222,7 @@ class Events:
     except ValueError:
       return
     kind = event.get("type") if isinstance(event, dict) else None
+    self.count += isinstance(event, dict)
     if kind == "result":
       self.result = event
     elif kind in ("tool_use", "tool_result"):
@@ -258,61 +267,8 @@ def hermes_env(
   return env
 
 
-async def solve(session: taskbridge.Session) -> str:
-  """Runs Hermes on the task session and returns the final answer.
-
-  Args:
-    session: The active task session.
-
-  Returns:
-    The final message produced by Hermes, after `checks.final_answer`.
-  """
-  with tempfile.TemporaryDirectory(
-      prefix="hermes-", ignore_cleanup_errors=True
-  ) as scratch:
-    home = pathlib.Path(scratch)
-    shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
-    # hermes saves long command output to a local file and points the model at
-    # it, but the model's file tools read the task container. A file at that
-    # directory's path turns this off.
-    (home / "cache").mkdir()
-    (home / "cache" / "terminal-output").touch()
-    query = home / "task.md"
-    query.write_text(prompts.build_instruction(session.instruction))
-    async with taskbridge.Relay(session) as relay:
-      # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-      (home / "config.yaml").write_text(
-          json.dumps(hermes_config(session, relay), indent=2)
-      )
-      argv = [
-          HERMES,
-          "--yolo",
-          "chat",
-          "--query-file",
-          str(query),
-          "--format",
-          "stream-json",
-          "--model",
-          os.environ["MODEL_NAME"],
-          "--provider",
-          PROVIDER,
-          "--ignore-rules",
-          "--source",
-          "tool",
-      ]
-      left = session.time_left()
-      if left is not None:
-        argv += ["--run-budget", str(run_budget(left))]
-      events = Events(session)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=hermes_env(relay, home, session.workdir),
-          cwd=str(home),
-          on_line=events.on_line,
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="hermes: ",
-      )
+async def report_usage(session: taskbridge.Session, events: Events) -> None:
+  """Reports the token counts of one `hermes chat` run, if it gave any."""
   tokens = events.result.get("tokens")
   if isinstance(tokens, dict) and tokens:
     n = {k: v for k, v in tokens.items() if isinstance(v, int)}
@@ -324,6 +280,106 @@ async def solve(session: taskbridge.Session) -> str:
         output_tokens=n.get("output", 0),
         input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
     )
+
+
+def startup_crash(done: taskbridge.Finished, events: Events) -> bool:
+  """Tells whether `hermes chat` died before doing anything (retry is safe).
+
+  Hermes v0.22.2 sometimes dies at startup with a `_DeadlockError` in
+  `tools.environments.base`: a non-zero exit with no stream event at all.
+  """
+  return done.code > 0 and events.count == 0
+
+
+async def chat(
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    home: pathlib.Path,
+    query_text: str,
+) -> tuple[taskbridge.Finished, Events]:
+  """Runs `hermes chat` on `query_text`; retries once after a startup crash."""
+  query = home / "task.md"
+  query.write_text(query_text)
+  argv = [
+      HERMES,
+      "--yolo",
+      "chat",
+      "--query-file",
+      str(query),
+      "--format",
+      "stream-json",
+      "--model",
+      os.environ["MODEL_NAME"],
+      "--provider",
+      PROVIDER,
+      "--ignore-rules",
+      "--source",
+      "tool",
+  ]
+  for attempt in range(STARTUP_ATTEMPTS):
+    left = session.time_left()
+    run_argv = argv + ([] if left is None else ["--run-budget", str(run_budget(left))])
+    events = Events(session)
+    done = await taskbridge.run_process(
+        run_argv,
+        session,
+        env=hermes_env(relay, home, session.workdir),
+        cwd=str(home),
+        on_line=events.on_line,
+        stop_before_sec=STOP_BEFORE_SEC,
+        log_prefix="hermes: ",
+    )
+    await report_usage(session, events)
+    if (
+        attempt + 1 == STARTUP_ATTEMPTS
+        or session.cancelled.is_set()
+        or not startup_crash(done, events)
+    ):
+      break
+    await session.log(f"hermes exited {done.code} at startup; retrying")
+    await asyncio.sleep(RETRY_BACKOFF_SEC)
+  return done, events
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Runs Hermes on the task session and returns the final answer.
+
+  On a full engineering task, the deliverables are then checked without the
+  model; if they have critical defects and time remains, Hermes gets one
+  targeted repair turn.
+
+  Args:
+    session: The active task session.
+
+  Returns:
+    The final message produced by Hermes, after `checks.final_answer`.
+  """
+  started = time.monotonic()
+  timeout = session.limits.get("agent_timeout_sec")
+  full = isinstance(timeout, (int, float)) and timeout >= prompts.FULL_TASK_SEC
+  with tempfile.TemporaryDirectory(
+      prefix="hermes-", ignore_cleanup_errors=True
+  ) as scratch:
+    home = pathlib.Path(scratch)
+    shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
+    # hermes saves long command output to a local file and points the model at
+    # it, but the model's file tools read the task container. A file at that
+    # directory's path turns this off.
+    (home / "cache").mkdir()
+    (home / "cache" / "terminal-output").touch()
+    async with taskbridge.Relay(session) as relay:
+      # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+      (home / "config.yaml").write_text(
+          json.dumps(hermes_config(session, relay), indent=2)
+      )
+      done, events = await chat(
+          session,
+          relay,
+          home,
+          prompts.build_instruction(session.instruction, timeout),
+      )
+      if full:
+        await repair(session, relay, home, started)
   answer, warnings = checks.final_answer(
       events.answer or session.final_message,
       f"hermes exited with code {done.code} without a final answer.",
@@ -331,6 +387,32 @@ async def solve(session: taskbridge.Session) -> str:
   for warning in warnings:
     await session.log(f"check: {warning}")
   return answer
+
+
+async def repair(
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    home: pathlib.Path,
+    started: float,
+) -> None:
+  """Checks the deliverables; runs at most one Hermes turn to fix defects."""
+
+  def enough(seconds: float) -> bool:
+    left = session.time_left()
+    return not session.cancelled.is_set() and (left is None or left > seconds)
+
+  if not enough(GATE_MIN_SEC):
+    return
+  defects = await checks.deterministic_gate(session, time.monotonic() - started)
+  if not defects:
+    return
+  await session.log("deliverable check: " + "; ".join(defects[:10]))
+  if not enough(FIX_MIN_SEC):
+    return
+  await chat(session, relay, home, prompts.fix_instruction(defects))
+  if enough(GATE_MIN_SEC):
+    left = await checks.deterministic_gate(session, time.monotonic() - started)
+    await session.log(f"deliverable check after fix: {len(left)} defects")
 
 
 if __name__ == "__main__":

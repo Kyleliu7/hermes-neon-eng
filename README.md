@@ -13,14 +13,26 @@ MCP servers are passed through; Hermes keeps its subagent delegation, context
 compression and its wrap-up notice before the deadline. Cancel and `done` are
 handled by `taskbridge.py`.
 
+## Engineering upgrades
+
+- **Startup retry:** if `hermes chat` exits non-zero before emitting any event
+  (Hermes v0.22.2's intermittent `_DeadlockError`), it is run once more after a
+  short pause.
+- **Playbook:** full tasks (>= 900 s) get an inventory / constraint-matrix /
+  code-first / self-audit prompt; short `kit check` stages are untouched.
+- **Deliverable gate:** on full tasks with > 180 s left, a zero-model-call script
+  checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
+  pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair
+  turn with the exact defect list, then the gate re-runs.
+
 ## Files
 
 | File | What it is |
 |---|---|
 | `submission.yaml` | Name, model, how Hermes is installed, how the server starts |
 | `serve.py` | Builds Hermes's config, runs it, returns the answer |
-| `prompts.py` | **Seam:** `build_instruction()`; fill `ENGINEERING_NOTES` (constraint matrix, source quoting) |
-| `checks.py` | **Seam:** `final_answer()`; add safe deterministic checks to `CHECKS` |
+| `prompts.py` | **Seam:** `build_instruction()`; `ENGINEERING_NOTES` playbook, added only when the time limit is >= 900 s |
+| `checks.py` | **Seam:** `final_answer()` plus `deterministic_gate()`, a stdlib-only deliverable check run in the task container |
 | `taskbridge.py` | Serve protocol, relay, MCP passthrough (unchanged from the sample) |
 | `task_env/` | Hermes plugin that runs commands in the task container (unchanged) |
 | `tests/test_entry.py` | Offline tests: `python -m unittest discover -s tests` |
