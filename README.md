@@ -24,6 +24,11 @@ handled by `taskbridge.py`.
   checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
   pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair
   turn with the exact defect list, then the gate re-runs.
+- **Verifier + repair loop:** on full tasks with > 600 s left (and `ENABLE_ENG_VERIFIER`
+  not `0`), a fresh-context Hermes peer reviewer re-reads the inputs, inspects the saved
+  deliverables, runs an independent `/tmp/verify_audit.py` and ends with `VERDICT: PASS|FAIL`
+  (time cap min(35% of remaining, 1800 s)). On `FAIL` with > 420 s left, one repair turn runs,
+  then the gate re-runs. Unparseable output counts as PASS; cancel aborts both.
 
 ## Files
 
@@ -31,8 +36,8 @@ handled by `taskbridge.py`.
 |---|---|
 | `submission.yaml` | Name, model, how Hermes is installed, how the server starts |
 | `serve.py` | Builds Hermes's config, runs it, returns the answer |
-| `prompts.py` | **Seam:** `build_instruction()`; `ENGINEERING_NOTES` playbook, added only when the time limit is >= 900 s |
-| `checks.py` | **Seam:** `final_answer()` plus `deterministic_gate()`, a stdlib-only deliverable check run in the task container |
+| `prompts.py` | **Seam:** `build_instruction()`, `verifier_instruction()`, `repair_from_review_instruction()`; `ENGINEERING_NOTES` playbook, added only when the time limit is >= 900 s |
+| `checks.py` | **Seam:** `final_answer()`, `parse_verdict()` plus `deterministic_gate()`, a stdlib-only deliverable check run in the task container |
 | `taskbridge.py` | Serve protocol, relay, MCP passthrough (unchanged from the sample) |
 | `task_env/` | Hermes plugin that runs commands in the task container (unchanged) |
 | `tests/test_entry.py` | Offline tests: `python -m unittest discover -s tests` |

@@ -8,6 +8,7 @@ DOCX, ZIP or IFC files. It never raises, so a broken gate cannot lose an answer.
 """
 
 import json
+import re
 import shlex
 from typing import Callable
 
@@ -173,3 +174,19 @@ def final_answer(answer: str, fallback: str = "") -> tuple[str, list[str]]:
     if warning:
       warnings.append(warning)
   return text or "(no final answer was produced)", warnings
+
+
+_VERDICT = re.compile(r"VERDICT\s*:\s*\**\s*(PASS|FAIL)\b", re.I)
+
+
+def parse_verdict(text: str) -> tuple[str, str]:
+  """Parses the last `VERDICT: PASS|FAIL` line of a peer review.
+
+  Returns:
+    `(verdict, details)` where details is the text after the verdict line.
+    Defaults to `("PASS", "")` unless an explicit FAIL is found.
+  """
+  matches = list(_VERDICT.finditer(text or ""))
+  if matches and matches[-1].group(1).upper() == "FAIL":
+    return "FAIL", text[matches[-1].end():].strip()
+  return "PASS", ""

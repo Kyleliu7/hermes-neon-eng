@@ -57,3 +57,49 @@ def fix_instruction(defects: list[str]) -> str:
       " confirm each file now opens correctly, then reply with a one-paragraph"
       " summary of what you fixed."
   )
+
+
+def verifier_instruction(original_instruction: str, worker_summary: str) -> str:
+  """Returns the fresh-context peer-review request (general, any discipline)."""
+  return f"""\
+You are a skeptical Peer-Review Engineer with a fresh context. Another engineer
+has finished the task below. Independently verify the work; do not trust their
+summary and do not modify any deliverable.
+
+1. Re-read the original task and scan every project input file (PDF, .eml
+   emails, .xlsx, .docx, drawings/CAD, data). Look for missed requirements,
+   superseded revisions, and edge-case scenarios or load cases.
+2. Open the actual saved deliverables in /output and the working directory.
+3. Write and run an independent Python script at /tmp/verify_audit.py (never in
+   a deliverable folder). Recompute the key numbers and check EVERY hard
+   safety, code and feasibility constraint across EVERY applicable scenario or
+   load case. Also judge whether the design is over-conservative or misses a
+   stated cost or objective bound.
+4. End with a final line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
+   a concise numbered list of exact engineering defects, missed constraints,
+   failing scenarios and concrete optimization/repair actions.
+
+=== ORIGINAL TASK ===
+{original_instruction}
+
+=== WORKER SUMMARY (unverified) ===
+{worker_summary or "(none)"}
+"""
+
+
+def repair_from_review_instruction(original_instruction: str, review_report: str) -> str:
+  """Returns the repair-and-optimize request built from a failed peer review."""
+  return f"""\
+An independent peer review of your work returned VERDICT: FAIL.
+
+=== PEER REVIEW ===
+{review_report}
+
+=== ORIGINAL TASK ===
+{original_instruction}
+
+Fix every FAIL item. Re-verify all hard constraints across all scenarios and
+load cases in Python. Optimize the objective while keeping 100% hard-constraint
+compliance. Update all deliverables cleanly at their required paths, confirm
+each opens correctly, and finish with a short summary of the verified margins.
+"""

@@ -48,6 +48,13 @@ RETRY_BACKOFF_SEC = 1.5
 # deliverable check needs this much time left; a repair turn needs more
 GATE_MIN_SEC = 180
 FIX_MIN_SEC = 300
+# independent verifier: needs this much time left; a FAIL verdict triggers one
+# repair turn when more than REPAIR_MIN_SEC remains (always leaving a reserve)
+VERIFY_MIN_REMAINING_SEC = 600
+VERIFY_SHARE = 0.35
+VERIFY_MAX_SEC = 1800
+REPAIR_MIN_SEC = 420
+REPAIR_RESERVE_SEC = 180
 # Gemini is reached through the gateway's OpenAI Chat Completions endpoint
 # (MODEL_BASE_URL). hermes keeps each tool call's Gemini thought signature
 # (`extra_content`) and sends it back on its own, so no patch is needed.
@@ -296,6 +303,7 @@ async def chat(
     relay: taskbridge.Relay,
     home: pathlib.Path,
     query_text: str,
+    cap_sec: float | None = None,
 ) -> tuple[taskbridge.Finished, Events]:
   """Runs `hermes chat` on `query_text`; retries once after a startup crash."""
   query = home / "task.md"
@@ -318,6 +326,8 @@ async def chat(
   ]
   for attempt in range(STARTUP_ATTEMPTS):
     left = session.time_left()
+    if left is not None and cap_sec is not None:
+      left = min(left, cap_sec)
     run_argv = argv + ([] if left is None else ["--run-budget", str(run_budget(left))])
     events = Events(session)
     done = await taskbridge.run_process(
@@ -341,6 +351,23 @@ async def chat(
   return done, events
 
 
+def prepare_home(
+    home: pathlib.Path, session: taskbridge.Session, relay: taskbridge.Relay
+) -> None:
+  """Creates an isolated Hermes home (plugin, config, no saved state)."""
+  home.mkdir(parents=True, exist_ok=True)
+  shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
+  # hermes saves long command output to a local file and points the model at
+  # it, but the model's file tools read the task container. A file at that
+  # directory's path turns this off.
+  (home / "cache").mkdir()
+  (home / "cache" / "terminal-output").touch()
+  # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+  (home / "config.yaml").write_text(
+      json.dumps(hermes_config(session, relay), indent=2)
+  )
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Hermes on the task session and returns the final answer.
 
@@ -360,18 +387,9 @@ async def solve(session: taskbridge.Session) -> str:
   with tempfile.TemporaryDirectory(
       prefix="hermes-", ignore_cleanup_errors=True
   ) as scratch:
-    home = pathlib.Path(scratch)
-    shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
-    # hermes saves long command output to a local file and points the model at
-    # it, but the model's file tools read the task container. A file at that
-    # directory's path turns this off.
-    (home / "cache").mkdir()
-    (home / "cache" / "terminal-output").touch()
+    home = pathlib.Path(scratch) / "worker"
     async with taskbridge.Relay(session) as relay:
-      # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-      (home / "config.yaml").write_text(
-          json.dumps(hermes_config(session, relay), indent=2)
-      )
+      prepare_home(home, session, relay)
       done, events = await chat(
           session,
           relay,
@@ -380,6 +398,11 @@ async def solve(session: taskbridge.Session) -> str:
       )
       if full:
         await repair(session, relay, home, started)
+        revised = await verify(
+            session, relay, pathlib.Path(scratch), started, events
+        )
+        if revised:
+          events.result = {"text": revised}
   answer, warnings = checks.final_answer(
       events.answer or session.final_message,
       f"hermes exited with code {done.code} without a final answer.",
@@ -413,6 +436,66 @@ async def repair(
   if enough(GATE_MIN_SEC):
     left = await checks.deterministic_gate(session, time.monotonic() - started)
     await session.log(f"deliverable check after fix: {len(left)} defects")
+
+
+async def verify(
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    scratch: pathlib.Path,
+    started: float,
+    worker: Events,
+) -> str:
+  """Runs a fresh-context peer review and at most one repair turn on FAIL.
+
+  Returns:
+    The repair turn's final answer, or "" when the worker's answer stands.
+  """
+  if os.environ.get("ENABLE_ENG_VERIFIER", "1") != "1":
+    return ""
+
+  def remaining() -> float:
+    left = session.time_left()
+    return float("inf") if left is None else left
+
+  if session.cancelled.is_set() or remaining() <= VERIFY_MIN_REMAINING_SEC:
+    return ""
+  summary = worker.answer or session.final_message
+  cap = min(int(remaining() * VERIFY_SHARE), VERIFY_MAX_SEC)
+  home = scratch / "verifier"
+  prepare_home(home, session, relay)
+  _, review = await chat(
+      session,
+      relay,
+      home,
+      prompts.verifier_instruction(session.instruction, summary),
+      cap_sec=cap,
+  )
+  report = review.answer or session.final_message
+  verdict, _ = checks.parse_verdict(report)
+  await session.log(f"verifier verdict: {verdict}")
+  if (
+      verdict != "FAIL"
+      or session.cancelled.is_set()
+      or remaining() <= REPAIR_MIN_SEC
+  ):
+    return ""
+  home = scratch / "repair"
+  prepare_home(home, session, relay)
+  _, fixed = await chat(
+      session,
+      relay,
+      home,
+      prompts.repair_from_review_instruction(session.instruction, report),
+      cap_sec=max(int(remaining() - REPAIR_RESERVE_SEC), 1),
+  )
+  if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
+    defects = await checks.deterministic_gate(
+        session, time.monotonic() - started
+    )
+    if defects and remaining() > FIX_MIN_SEC:
+      await session.log("deliverable check after review: " + "; ".join(defects[:10]))
+      await chat(session, relay, home, prompts.fix_instruction(defects))
+  return fixed.answer
 
 
 if __name__ == "__main__":

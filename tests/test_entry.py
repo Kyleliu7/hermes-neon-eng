@@ -193,6 +193,7 @@ class FakeSession:
 class ServeFlowTest(unittest.TestCase):
 
   def setUp(self):
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
     self.runs, self.codes = [], []
     self.old = (serve.taskbridge.run_process, serve.RETRY_BACKOFF_SEC, serve.hermes_env,
                 checks.deterministic_gate)
@@ -209,6 +210,9 @@ class ServeFlowTest(unittest.TestCase):
     self.runs.append(pathlib.Path(argv[argv.index("--query-file") + 1]).read_text())
     for _ in range(events):
       await on_line(b'{"type": "text", "text": "hi"}')
+    if getattr(self, "texts", None):
+      line = json.dumps({"type": "result", "text": self.texts.pop(0)})
+      await on_line(line.encode())
     return types.SimpleNamespace(code=code, stderr="", stopped=False)
 
   def chat(self, session=None):
@@ -259,6 +263,73 @@ class ServeFlowTest(unittest.TestCase):
     self.assertEqual(len(self.runs), 1)
     self.runs.clear()
     self.solve(FakeSession(left=200), [["x: bad"]])  # too little time to repair
+    self.assertEqual(len(self.runs), 1)
+
+
+class VerifierTest(ServeFlowTest):
+  # inherit the fake process and helpers only, not the verifier-off tests
+  test_zero_request_crash_retries_once = test_crash_is_retried_only_once = None
+  test_failure_after_requests_does_not_retry = test_cancelled_does_not_retry = None
+  test_defects_trigger_one_fix_turn = test_clean_short_or_late_tasks_do_not_fix = None
+
+  def setUp(self):
+    super().setUp()
+    os.environ["ENABLE_ENG_VERIFIER"] = "1"
+    self.texts = []
+    self.gates = 0
+
+  def tearDown(self):
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    super().tearDown()
+
+  def run_flow(self, session, texts):
+    self.texts = list(texts)
+    async def gate(*a):
+      self.gates += 1
+      return []
+    checks.deterministic_gate = gate
+    self.codes = [(0, 1)] * 5
+    return asyncio.run(serve.solve(session))
+
+  def test_parse_verdict(self):
+    self.assertEqual(checks.parse_verdict("x\nVERDICT: PASS"), ("PASS", ""))
+    self.assertEqual(checks.parse_verdict("verdict: fail\n1. bad"), ("FAIL", "1. bad"))
+    self.assertEqual(checks.parse_verdict("no verdict here"), ("PASS", ""))
+    self.assertEqual(checks.parse_verdict(""), ("PASS", ""))
+
+  def test_skips(self):
+    self.run_flow(FakeSession(timeout=600), ["w"])
+    self.assertEqual(len(self.runs), 1)
+    self.runs.clear()
+    self.run_flow(FakeSession(left=500), ["w"])
+    self.assertEqual(len(self.runs), 1)
+    self.runs.clear()
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    self.run_flow(FakeSession(), ["w"])
+    self.assertEqual(len(self.runs), 1)
+    self.runs.clear()
+    os.environ["ENABLE_ENG_VERIFIER"] = "1"
+    cancelled = FakeSession()
+    cancelled.cancelled.set()
+    self.run_flow(cancelled, ["w"])
+    self.assertEqual(len(self.runs), 1)
+
+  def test_pass_does_not_repair(self):
+    answer = self.run_flow(FakeSession(), ["worker", "ok\nVERDICT: PASS"])
+    self.assertEqual(len(self.runs), 2)
+    self.assertIn("Peer-Review Engineer", self.runs[1])
+    self.assertEqual(answer, "worker")
+
+  def test_fail_triggers_one_repair_and_gate(self):
+    answer = self.run_flow(
+        FakeSession(), ["worker", "VERDICT: FAIL\n1. beam fails", "fixed"])
+    self.assertEqual(len(self.runs), 3)
+    self.assertIn("1. beam fails", self.runs[2])
+    self.assertEqual(answer, "fixed")
+    self.assertEqual(self.gates, 2)  # format gate + gate after repair
+
+  def test_fail_without_time_does_not_repair(self):
+    self.run_flow(FakeSession(left=500), ["w", "VERDICT: FAIL"])
     self.assertEqual(len(self.runs), 1)
 
 
