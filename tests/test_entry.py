@@ -407,7 +407,7 @@ class PrescanTest(unittest.TestCase):
     self.assertEqual(prescan.clean("Traceback boom"), "")
     self.assertEqual(prescan.clean(None), "")
     big = "PROJECT INVENTORY\n" + "line\n" * 5000
-    self.assertLessEqual(len(prescan.clean(big)), 5500)
+    self.assertLessEqual(len(prescan.clean(big)), prescan.MAX_CHARS)
     self.assertEqual(prescan.clean("PROJECT INVENTORY\r\nline"), "PROJECT INVENTORY\nline")
 
   def test_authority_map_fallbacks(self):
@@ -759,12 +759,45 @@ class JudgePromptTest(unittest.TestCase):
     verifier = prompts.verifier_instruction("task", "worker summary")
     for prompt in (prompts.ENGINEERING_NOTES, verifier,
                    prompts.tournament_judge_instruction("task", "", [])):
-      for phrase in ("every quoted parameter or measurement", "raw source data",
-                     "From / To / Cc", "revision dates and addenda", "HOLD / conditional hold",
-                     "governing-parameter conflicts", "unverified lab/field discrepancies",
-                     "broken hold-point procedures", "verified before release"):
+      for phrase in ("EVERY parameter and column", "raw source tables",
+                     "From / To / Cc", "who actually received",
+                     "title-block", "revision-table issue date",
+                     "enforce the HOLD", "never decline to hold",
+                     "never approve while a hold remains"):
         self.assertIn(phrase, prompt)
     self.assertIn("use `VERDICT: FAIL` while it remains", verifier)
+
+  def test_geometry_and_register_audit(self):
+    verifier = prompts.verifier_instruction("task", "worker summary")
+    for prompt in (prompts.ENGINEERING_NOTES, verifier,
+                   prompts.tournament_judge_instruction("task", "", [])):
+      for phrase in ("openings, cutouts, voids", "assert zero overlap",
+                     "exact same element/cell array", "counteracting dead-load factors",
+                     "orthogonal axis", "Requirements Register", "zero unregistered constraints"):
+        self.assertIn(phrase, prompt)
+
+  def test_prescan_document_provenance(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      (root / "S-101_Drawing.txt").write_text(
+          "TITLE BLOCK\nDrawing S-101\nRev. 2\nIssue Date: 06/18/2026\n",
+          encoding="utf-8",
+      )
+      docx_path = root / "Spec_Memo.docx"
+      with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            "<w:document><w:body><w:p>Addendum 3 issued 2026-07-01</w:p></w:body></w:document>",
+        )
+      script = root / "_scan.py"
+      script.write_text(prescan.SCAN_SCRIPT, encoding="utf-8")
+      out = subprocess.check_output(
+          [sys.executable, str(script), str(root), str(prescan.MAX_CHARS)],
+          text=True,
+      )
+      self.assertIn("Document revision/date headers", out)
+      self.assertIn("S-101_Drawing.txt: revs=Rev. 2 | dates=06/18/2026", out)
+      self.assertIn("Spec_Memo.docx: revs=Addendum 3 | dates=2026-07-01", out)
 
 
   def test_strategy_notes_differ(self):

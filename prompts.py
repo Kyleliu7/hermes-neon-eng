@@ -20,14 +20,32 @@ met or no further feasible improvement exists within the supported search
 space. Track the objective bound separately during the search if the initial
 feasible design misses it. Verify the final bound and report any shortfall."""
 
-FORENSIC_AUDIT = """Cross-check every quoted parameter or measurement in summary reports against
-raw source data (.xlsx, .csv, lab tables or drawings). Use governing raw data
-when a narrative summary disagrees. Audit .eml routing (From / To / Cc),
-revision dates and addenda for procedural or chain-of-custody discrepancies.
-Verify authority and applicability before treating a newer record as controlling.
-Issue a HOLD / conditional hold for unresolved governing-parameter conflicts,
-unverified lab/field discrepancies or broken hold-point procedures. State what
-must be resolved and verified before release. Never approve while a hold remains."""
+FORENSIC_AUDIT = """Cross-check EVERY parameter and column in raw source tables (.xlsx, .csv, lab
+or field logs, drawings) against narrative summaries and calculation inputs —
+never stop after finding one discrepancy; use governing raw data when a
+narrative disagrees. Audit .eml/transmittal routing (From / To / Cc) and
+explicitly state who actually received key field or monitoring records (by
+name and party/role), not just future transmittal rules. Compare every cited
+drawing/spec revision and date in calculations against the actual title-block
+or revision-table issue date on the source document and flag any mismatch.
+Verify authority and applicability before treating a newer record as
+controlling. When a contract/spec clause conditions subsequent loading,
+placement, or construction milestones on written verification of an open item,
+explicitly impose and enforce the HOLD on that upcoming milestone/placement
+until resolved and verified — never decline to hold or defer to schedule
+pressure, and never approve while a hold remains."""
+
+GEOMETRY_AND_AUDIT = """Model openings, cutouts, voids and keep-out zones explicitly as excluded
+geometry in Python; assert zero overlap with openings and derive all BOM or
+schedule quantities programmatically from the exact same element/cell array.
+Independently re-derive every reported demand, force, deflection and governing
+scenario from raw loads + governing code load combinations (explicitly checking
+counteracting dead-load factors on uplift/overturning AND orthogonal axis
+orientation L vs B for directional loads) so reported numbers match physics.
+If a Requirements Register or Compliance Matrix is required, audit that EVERY
+hard constraint, scenario/load case, geometric exclusion and code/contract rule
+has an explicit, traceable register row (zero unregistered constraints, zero
+fabricated rows)."""
 
 ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
 
@@ -53,7 +71,9 @@ Phase 3 - Pareto parametric optimization (O').
 Phase 4 - Assemble and audit. Build the deliverables at their exact required
 paths (non-empty, valid format, no formula errors, no NaN/Inf), make numbers in
 BOM, tables and memos match the code outputs, and re-run `/tmp/spec_suite.py`
-one last time. End with a short summary: paths, key results, constraint margins.
+one last time.
+{GEOMETRY_AND_AUDIT}
+End with a short summary: paths, key results, constraint margins.
 """
 
 
@@ -118,6 +138,7 @@ summary and do not modify any deliverable.
    folder). Recompute the key numbers independently and test EVERY hard safety,
    code and feasibility constraint across EVERY applicable scenario or load
    case, plus any stated cost or objective bound.
+{GEOMETRY_AND_AUDIT}
 5. Report any HOLD / conditional hold and use `VERDICT: FAIL` while it remains.
    End with a verdict line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
    a concise numbered list of exact engineering defects, missed constraints,
@@ -218,6 +239,7 @@ write the final deliverables there. Do not trust either summary.
    one unified `/tmp/judge_audit.py` (never in a deliverable folder) that
    independently resolves every disagreement from the inputs and tests EVERY
    hard safety, code and feasibility constraint in EVERY scenario or load case.
+{GEOMETRY_AND_AUDIT}
 4. Select the superior compliant candidate, or synthesize the best verified
    parts of both (e.g. stricter physics from one, tighter cost from the other).
    Build a unified `/tmp/spec_suite.py` for the selected design from the

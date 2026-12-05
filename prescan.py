@@ -14,21 +14,26 @@ import shlex
 from typing import Any
 
 SCAN_PATH = "/tmp/_prescan.py"
-MAX_CHARS = 5500
+MAX_CHARS = 6500
 TRUNCATED = "\n  ... (truncated)"
 
 SCAN_SCRIPT = r'''
-import datetime, email.parser, email.policy, email.utils, os, re, sys, zipfile
+import datetime, email.parser, email.policy, email.utils, os, re, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
 
-root, LIMIT = sys.argv[1], max(0, min(int(sys.argv[2]), 5500))
+root, LIMIT = sys.argv[1], max(0, min(int(sys.argv[2]), 6500))
 SKIP = {"node_modules", "__pycache__", "site-packages"}
-MAX_FILES, MAX_PER_TYPE, MAX_EML = 600, 25, 40
+MAX_FILES, MAX_PER_TYPE, MAX_EML, MAX_PROV = 600, 25, 40, 25
 REV = re.compile(
     r"(?<![A-Za-z0-9])(rev(?:ision)?[ _.-]?[A-Za-z0-9]{1,3}|r[0-9]{1,2}|v[0-9]{1,2}(?:\.[0-9]+)?"
     r"|addend(?:um|a)|superseded|supersedes|obsolete|final|draft|as[ _-]?built|"
     r"(?:19|20)[0-9]{2}[-_.]?[01][0-9][-_.]?[0-3][0-9])(?![A-Za-z0-9])", re.I)
 BODY_HINT = re.compile(r"(supersed\w*|addend\w*|revis\w*|replac\w*|obsolete|disregard|instead of)", re.I)
+DOC_DATE = re.compile(
+    r"(?:(?:19|20)[0-9]{2}[-/.][01]?[0-9][-/.][0-3]?[0-9]|"
+    r"[01]?[0-9]/[0-3]?[0-9]/(?:19|20)[0-9]{2}|"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+[0-3]?[0-9],?\s+(?:19|20)[0-9]{2})", re.I)
+DOC_REV = re.compile(r"\b(rev(?:ision)?\.?\s*[A-Za-z0-9]{1,4}|addend(?:um|a)\s*[A-Za-z0-9]{1,3})\b", re.I)
 
 
 def walk():
@@ -96,7 +101,45 @@ def xlsx_sheets(p):
     return None
 
 
-groups, emls, flags, sheets = {}, [], [], []
+def doc_head_text(p, ext):
+  try:
+    if ext in (".txt", ".md", ".csv"):
+      with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+        return fh.read(3000)
+    if ext == ".docx":
+      with zipfile.ZipFile(p) as z:
+        parts = [n for n in ("word/header1.xml", "word/document.xml") if n in z.namelist()]
+        chunks = []
+        for n in parts:
+          xml = z.read(n).decode("utf-8", errors="ignore")
+          chunks.append(re.sub(r"<[^>]+>", " ", xml))
+        return " ".join(chunks)[:3500]
+    if ext == ".pdf":
+      try:
+        r = subprocess.run(
+            ["pdftotext", "-f", "1", "-l", "2", p, "-"],
+            capture_output=True, text=True, timeout=2, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+          return r.stdout[:3500]
+      except Exception:
+        pass
+  except Exception:
+    pass
+  return ""
+
+
+def doc_provenance(p, ext):
+  txt = doc_head_text(p, ext)
+  if not txt:
+    return None
+  revs = list(dict.fromkeys(" ".join(m.group(1).split()) for m in DOC_REV.finditer(txt)))[:4]
+  dates = list(dict.fromkeys(" ".join(m.group(0).split()) for m in DOC_DATE.finditer(txt)))[:4]
+  if not revs and not dates:
+    return None
+  return (revs, dates)
+
+
+groups, emls, flags, sheets, prov = {}, [], [], [], []
 for p in walk():
   ext = os.path.splitext(p)[1].lower() or "(none)"
   groups.setdefault(ext, []).append(p)
@@ -106,6 +149,10 @@ for p in walk():
     flags.append((rel(p), marks))
   if ext == ".eml" and len(emls) < MAX_EML:
     emls.append((eml_info(p), rel(p)))
+  if ext in (".pdf", ".docx", ".txt", ".md") and len(prov) < MAX_PROV:
+    info = doc_provenance(p, ext)
+    if info:
+      prov.append((rel(p), info[0], info[1]))
   if ext in (".xlsx", ".xlsm") and len(sheets) < 15:
     names = xlsx_sheets(p)
     if names is not None:
@@ -125,6 +172,15 @@ if emls:
     cc_field = " | Cc: " + cc if cc else ""
     out.append("  %d. Date: %s | From: %s | To: %s%s | Subject: %s | %s%s" % (
         i, when, frm, to, cc_field, subj, path, " | mentions: " + hint if hint else ""))
+if prov:
+  out.append("Document revision/date headers (cross-check cited dates & revisions against source title blocks):")
+  for path, revs, dates in prov:
+    parts = []
+    if revs:
+      parts.append("revs=" + ", ".join(revs))
+    if dates:
+      parts.append("dates=" + ", ".join(dates))
+    out.append("  %s: %s" % (path, " | ".join(parts)))
 if sheets:
   out.append("Workbook sheets:")
   for path, names in sheets:
