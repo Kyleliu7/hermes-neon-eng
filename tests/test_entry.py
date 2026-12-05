@@ -449,9 +449,15 @@ class PromptsV4Test(unittest.TestCase):
     self.assertNotIn("MAPTEXT", prompts.verifier_instruction("T", "S"))
 
   def test_no_task_specific_references(self):
-    text = prompts.ENGINEERING_NOTES + prescan.SCAN_SCRIPT
+    text = "\n".join((
+        prompts.build_instruction("task", prompts.FULL_TASK_SEC),
+        prompts.verifier_instruction("task", ""),
+        prompts.tournament_judge_instruction("task", "", []),
+        prescan.SCAN_SCRIPT,
+    ))
     for word in ("artifacts/", "dev grader"):
       self.assertNotIn(word, text)
+    self.assertNotRegex(text, r"\b[A-Z]\d{2}\b")
 
 
 class LoggingWiringTest(VerifierTest):
@@ -774,7 +780,62 @@ class JudgePromptTest(unittest.TestCase):
       for phrase in ("openings, cutouts, voids", "assert zero overlap",
                      "exact same element/cell array", "counteracting dead-load factors",
                      "orthogonal axis", "Requirements Register", "zero unregistered constraints"):
-        self.assertIn(phrase, prompt)
+        self.assertIn(phrase, " ".join(prompt.split()))
+
+  def test_model_and_design_basis_rules_reach_worker_verifier_and_judge(self):
+    stages = {
+        "worker": prompts.build_instruction("task", prompts.FULL_TASK_SEC),
+        "verifier": prompts.verifier_instruction("task", ""),
+        "judge": prompts.tournament_judge_instruction("task", "", []),
+    }
+    rules = {
+        "internal forces": (
+            "solved numerical model", "shears, moments", "boundary (including chord)",
+            "collector forces, reactions and deflections from that solution", "Integrate stress or shear",
+            "static equilibrium (sum of forces and moments zero for each static load case",
+            "Do not substitute single-span or tributary shortcuts",
+        ),
+        "opposing loads": (
+            "counteracting dead-load factors", "eligible superimposed dead load",
+            "component self-weight in D", "`/tmp/spec_suite.py`, print the gross demand",
+            "D_superimposed, D_self_weight, factor*D_total and net demand in consistent units",
+            "Apply each term once with the correct sign",
+        ),
+        "governing case": (
+            "For every component, compute dimensionless DCR = demand / capacity",
+            "for every applicable limit state in every scenario, using matched demands and limits",
+            "Include serviceability and operational limits",
+            "governing scenario and limit state with programmatic argmax(DCR)",
+            "specified tie rule or a deterministic order",
+        ),
+        "dependent minimum": (
+            "Check each dependent item's base minimum even when no adjustment applies",
+            "Recheck dependent sizes and margins after changing a primary selection",
+        ),
+        "basis of exceptions": (
+            "In the design basis, cite each exception, state the default rule",
+            "threshold or condition that triggers the exception, and quantify its effect",
+        ),
+    }
+    for stage, prompt in stages.items():
+      text = " ".join(prompt.split())
+      for rule, phrases in rules.items():
+        with self.subTest(stage=stage, rule=rule):
+          for phrase in phrases:
+            self.assertIn(phrase, text)
+
+  def test_judge_preserves_verified_requirements_from_both_candidates(self):
+    prompt = prompts.tournament_judge_instruction("task", "", [])
+    text = " ".join(prompt.split())
+    for phrase in (
+        "When a Requirements Register or Compliance Matrix is required",
+        "deduplicated UNION of verified, source-cited requirements from Candidate 1 AND Candidate 2",
+        "Preserve every distinct requirement and its citations even if one candidate is selected",
+        "Remove only demonstrably false or fabricated requirements and add any verified omissions",
+        "verify the final register still covers the union",
+    ):
+      self.assertIn(phrase, text)
+    self.assertLess(text.index("deduplicated UNION"), text.index("Select the superior compliant candidate"))
 
   def test_prescan_document_provenance(self):
     with tempfile.TemporaryDirectory() as tmp:

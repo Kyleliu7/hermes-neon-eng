@@ -38,10 +38,28 @@ pressure, and never approve while a hold remains."""
 GEOMETRY_AND_AUDIT = """Model openings, cutouts, voids and keep-out zones explicitly as excluded
 geometry in Python; assert zero overlap with openings and derive all BOM or
 schedule quantities programmatically from the exact same element/cell array.
-Independently re-derive every reported demand, force, deflection and governing
-scenario from raw loads + governing code load combinations (explicitly checking
-counteracting dead-load factors on uplift/overturning AND orthogonal axis
-orientation L vs B for directional loads) so reported numbers match physics.
+Independently re-derive reported demands from source inputs and governing combinations.
+Check orthogonal axis orientation for directional loads. For a solved numerical
+model, recover all reported shears, moments, boundary (including chord) and
+collector forces, reactions and deflections from that solution. Integrate stress
+or shear over the relevant cuts as needed. Verify static equilibrium (sum of
+forces and moments zero for each static load case, within numerical tolerance).
+Do not substitute single-span or tributary shortcuts for irregular or
+multi-support geometry.
+For uplift, overturning, buoyancy or other opposing loads, check counteracting
+dead-load factors wherever applicable. Include eligible superimposed dead load
+and component self-weight in D. In `/tmp/spec_suite.py`, print the gross demand,
+D_superimposed, D_self_weight, factor*D_total and net demand in consistent units.
+Apply each term once with the correct sign.
+For every component, compute dimensionless DCR = demand / capacity for every
+applicable limit state in every scenario, using matched demands and limits.
+Include serviceability and operational limits.
+Assign the governing scenario and limit state with programmatic argmax(DCR),
+using the specified tie rule or a deterministic order if none is given.
+Check each dependent item's base minimum even when no adjustment applies.
+Recheck dependent sizes and margins after changing a primary selection.
+In the design basis, cite each exception, state the default rule and the
+threshold or condition that triggers the exception, and quantify its effect.
 If a Requirements Register or Compliance Matrix is required, audit that EVERY
 hard constraint, scenario/load case, geometric exclusion and code/contract rule
 has an explicit, traceable register row (zero unregistered constraints, zero
@@ -62,7 +80,8 @@ any stated cost/objective bound. Print one PASS/FAIL line per check and a final
 `N FAIL` count for the hard feasibility assertions.
 
 Phase 2 - Feasible first. Solve in Python (numpy, scipy, pandas; explicit
-units, no mental arithmetic). Save a deliverable, then run `/tmp/spec_suite.py`
+units, no mental arithmetic). Include the model and sizing checks below in the
+suite. Save a deliverable, then run `/tmp/spec_suite.py`
 until ALL hard constraints pass in ALL scenarios (0 FAIL).
 
 Phase 3 - Pareto parametric optimization (O').
@@ -235,6 +254,11 @@ write the final deliverables there. Do not trust either summary.
 2. Compare Candidate 1 and Candidate 2 side by side: their deliverables and
    their /tmp/cand_*/spec_suite.py. Hunt for DISAGREEMENTS in assumptions,
    formulas, units, constraint coverage, scenarios, and objective/cost values.
+   When a Requirements Register or Compliance Matrix is required, start from
+   the deduplicated UNION of verified, source-cited requirements from Candidate 1
+   AND Candidate 2. Preserve every distinct requirement and its citations even
+   if one candidate is selected. Remove only demonstrably false or fabricated
+   requirements and add any verified omissions.
 3. Cross-test Candidate 1 against Candidate 2's spec suite and vice versa. Write
    one unified `/tmp/judge_audit.py` (never in a deliverable folder) that
    independently resolves every disagreement from the inputs and tests EVERY
@@ -249,6 +273,7 @@ write the final deliverables there. Do not trust either summary.
    /output and the working directory: valid format, non-empty, no formula
    errors, no NaN/Inf, memo/BOM numbers matching the code. Never trade a hard
    constraint for the objective; re-run `/tmp/judge_audit.py` on the final files.
+   If a register is required, verify the final register still covers the union.
 5. End with the selected candidate or synthesis, why it was selected, the
    verified margins across all hard constraints, and any HOLD / conditional
    hold with its release conditions.
