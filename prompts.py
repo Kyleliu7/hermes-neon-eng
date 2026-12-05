@@ -133,3 +133,81 @@ Fix every FAIL item:
    numbers match the code, confirm each file opens correctly, and finish with
    a short summary of the verified margins.
 """, authority_map)
+
+
+def candidate_strategy_note(index: int) -> str:
+  """Returns the strategy note that makes tournament candidate `index` differ."""
+  if index == 1:
+    return """=== CANDIDATE 1 STRATEGY: Conservative Code-First Engineer ===
+Prioritize exhaustive requirement extraction and strict hard-constraint
+compliance (G=1) across ALL load cases and scenarios. Build and pass the full
+`/tmp/spec_suite.py` and independent Python cross-checks BEFORE optimizing the
+objective; only then tighten the design, never at the expense of a constraint.
+Another engineer works independently on the same task, so make your assumptions
+explicit in `/tmp/constraints.md` (one line each: value, unit, source)."""
+  if index == 2:
+    return """=== CANDIDATE 2 STRATEGY: Independent Alternative & Optimization-First Engineer ===
+Derive the problem completely from scratch. Challenge implicit assumptions and
+edge-case definitions (boundary conditions, load combinations, revision
+overrides, unit conventions), then aggressively optimize the stated objective
+(O') with a Python parametric search while keeping EVERY hard constraint
+passing. Another engineer works independently on the same task, so make your
+assumptions explicit in `/tmp/constraints.md` (one line each: value, unit,
+source)."""
+  return ""
+
+
+def tournament_judge_instruction(
+    original_instruction: str, authority_map: str, candidates: list[dict]
+) -> str:
+  """Returns the fresh-context Adversarial Tournament Judge & Synthesizer request.
+
+  Args:
+    original_instruction: The task's instruction exactly as the evaluator sent it.
+    authority_map: Pre-scan inventory text, or "".
+    candidates: One dict per candidate with `index`, `dir`, `summary` and `gate`
+      (a list of format-gate defects, empty when clean).
+  """
+  blocks = []
+  for c in candidates:
+    gate = c.get("gate") or []
+    gate_text = "; ".join(str(g) for g in gate[:10]) if gate else "clean (no defects)"
+    blocks.append(
+        f"--- Candidate {c.get('index')}: files in {c.get('dir')}/ "
+        f"(deliverables under {c.get('dir')}/files/<original absolute path>, "
+        f"plus {c.get('dir')}/spec_suite.py and {c.get('dir')}/constraints.md) ---\n"
+        f"checks.py format gate: {gate_text}\n"
+        f"Summary (unverified): {c.get('summary') or '(none)'}"
+    )
+  listing = "\n\n".join(blocks) or "(no candidates)"
+  return with_authority_map(f"""You are an Adversarial Tournament Judge & Synthesizer with a fresh context. Two
+engineers solved the task below independently; each candidate's deliverables
+were moved out of the workspace into /tmp/cand_1/ and /tmp/cand_2/. The real
+output locations (/output and the working directory) are now clean and YOU must
+write the final deliverables there. Do not trust either summary.
+
+1. Re-read the original task and scan every project input file (PDF, .eml,
+   .xlsx, .docx, drawings/CAD, data). Use the Chronological Authority Map (if
+   given): newer emails and revisions override older inputs.
+2. Compare Candidate 1 and Candidate 2 side by side: their deliverables and
+   their /tmp/cand_*/spec_suite.py. Hunt for DISAGREEMENTS in assumptions,
+   formulas, units, constraint coverage, scenarios, and objective/cost values.
+3. Cross-test Candidate 1 against Candidate 2's spec suite and vice versa. Write
+   one unified `/tmp/judge_audit.py` (never in a deliverable folder) that
+   independently resolves every disagreement from the inputs and tests EVERY
+   hard safety, code and feasibility constraint in EVERY scenario or load case.
+4. Select the superior compliant candidate, or synthesize the best verified
+   parts of both (e.g. stricter physics from one, tighter cost from the other).
+   Write the final verified deliverables to the exact required output paths in
+   /output and the working directory: valid format, non-empty, no formula
+   errors, no NaN/Inf, memo/BOM numbers matching the code. Never trade a hard
+   constraint for the objective; re-run `/tmp/judge_audit.py` on the final files.
+5. End with a clear final summary: which candidate or synthesis won, why, and
+   the verified margins across all hard constraints.
+
+=== CANDIDATES ===
+{listing}
+
+=== ORIGINAL TASK ===
+{original_instruction}
+""", authority_map)

@@ -35,6 +35,7 @@ import checks
 import prescan
 import prompts
 import taskbridge
+import tournament
 
 HERE = pathlib.Path(__file__).resolve().parent
 HERMES = "/opt/harness/venv/bin/hermes"
@@ -58,6 +59,16 @@ VERIFY_MAX_SEC = 1800
 REPORT_LOG_CHARS = 1500
 REPAIR_MIN_SEC = 420
 REPAIR_RESERVE_SEC = 180
+# best-of-2 tournament (v5): TOURNAMENT_CANDIDATES=2 turns it on
+TOURNAMENT_ENV = "TOURNAMENT_CANDIDATES"
+TOURNAMENT_MIN_REMAINING_SEC = 2400
+TOURNAMENT_SHARE = 0.35
+TOURNAMENT_MAX_SEC = 3600
+# a second candidate plus a judge need at least this much time after candidate 1
+TOURNAMENT_NEXT_MIN_SEC = 1500
+JUDGE_MIN_SEC = 600
+JUDGE_RESERVE_SEC = 180
+NOTE_SEP = chr(10) * 2 + "---" + chr(10) * 2
 # Gemini is reached through the gateway's OpenAI Chat Completions endpoint
 # (MODEL_BASE_URL). hermes keeps each tool call's Gemini thought signature
 # (`extra_content`) and sends it back on its own, so no patch is needed.
@@ -396,19 +407,28 @@ async def solve(session: taskbridge.Session) -> str:
       amap = await prescan.authority_map(session, timeout)
       if amap:
         await session.log(f"prescan: authority map {len(amap)} chars")
-      done, events = await chat(
-          session,
-          relay,
-          home,
-          prompts.build_instruction(session.instruction, timeout, amap),
-      )
+      judged, outcome = False, None
+      if full and tournament_enabled(session):
+        outcome = await run_tournament(
+            session, relay, pathlib.Path(scratch), started, timeout, amap
+        )
+      if outcome:
+        done, events, judged = outcome
+      else:
+        done, events = await chat(
+            session,
+            relay,
+            home,
+            prompts.build_instruction(session.instruction, timeout, amap),
+        )
       if full:
         await repair(session, relay, home, started)
-        revised = await verify(
-            session, relay, pathlib.Path(scratch), started, events, amap
-        )
-        if revised:
-          events.result = {"text": revised}
+        if not judged:  # the tournament judge already audited the result
+          revised = await verify(
+              session, relay, pathlib.Path(scratch), started, events, amap
+          )
+          if revised:
+            events.result = {"text": revised}
   answer, warnings = checks.final_answer(
       events.answer or session.final_message,
       f"hermes exited with code {done.code} without a final answer.",
@@ -416,6 +436,100 @@ async def solve(session: taskbridge.Session) -> str:
   for warning in warnings:
     await session.log(f"check: {warning}")
   return answer
+
+
+def tournament_enabled(session: taskbridge.Session) -> bool:
+  """Tells whether the best-of-2 tournament runs on this (full) task."""
+  want = taskbridge.positive_int(os.environ.get(TOURNAMENT_ENV), 1)
+  left = session.time_left()
+  return (
+      want >= 2
+      and left is not None
+      and left > TOURNAMENT_MIN_REMAINING_SEC
+      and not session.cancelled.is_set()
+  )
+
+
+async def run_tournament(
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    scratch: pathlib.Path,
+    started: float,
+    timeout: float | None,
+    amap: str = "",
+) -> tuple[taskbridge.Finished, Events, bool] | None:
+  """Runs two isolated candidates, then an adversarial judge/synthesizer.
+
+  Returns:
+    `(done, events, judged)` of the last turn, or `None` when the workspace
+    could not be snapshotted (the caller then runs the normal single flow).
+    `judged` is False when it fell back to a single candidate.
+  """
+
+  def remaining() -> float:
+    left = session.time_left()
+    return float("inf") if left is None else left
+
+  workdir = session.workdir
+  c1, c2 = tournament.CAND_DIRS[1], tournament.CAND_DIRS[2]
+  if not await tournament.snapshot_baseline(session, workdir):
+    await session.log("tournament: snapshot failed; single candidate")
+    return None
+  base = prompts.build_instruction(session.instruction, timeout, amap)
+  archived1 = False
+  try:
+    cap = min(int(remaining() * TOURNAMENT_SHARE), TOURNAMENT_MAX_SEC)
+    home = scratch / "cand1"
+    prepare_home(home, session, relay)
+    done1, ev1 = await chat(
+        session, relay, home,
+        base + NOTE_SEP + prompts.candidate_strategy_note(1), cap_sec=cap,
+    )
+    summary1 = ev1.answer or session.final_message
+    if session.cancelled.is_set() or remaining() <= TOURNAMENT_NEXT_MIN_SEC:
+      await session.log("tournament: cand_1 done; too little time, single candidate")
+      return done1, ev1, False
+    gate1 = await checks.deterministic_gate(session, time.monotonic() - started)
+    n1 = await tournament.archive_candidate(session, workdir, c1)
+    if n1 <= 0:
+      await session.log(f"tournament: cand_1 archive gave {n1}; single candidate")
+      return done1, ev1, False
+    archived1 = True
+    await session.log(f"tournament: cand_1 done ({n1} files)")
+    cap = min(int(remaining() * TOURNAMENT_SHARE), TOURNAMENT_MAX_SEC)
+    home = scratch / "cand2"
+    prepare_home(home, session, relay)
+    done2, ev2 = await chat(
+        session, relay, home,
+        base + NOTE_SEP + prompts.candidate_strategy_note(2), cap_sec=cap,
+    )
+    summary2 = ev2.answer or session.final_message
+    gate2 = await checks.deterministic_gate(session, time.monotonic() - started)
+    n2 = await tournament.archive_candidate(session, workdir, c2)
+    await session.log(f"tournament: cand_2 done ({n2} files)")
+    if n2 <= 0 or remaining() <= JUDGE_MIN_SEC or session.cancelled.is_set():
+      await tournament.restore_candidate(session, workdir, c1)
+      await session.log("tournament: restored cand_1; single candidate")
+      return done1, ev1, False
+    candidates = [
+        {"index": 1, "dir": c1, "summary": summary1, "gate": gate1},
+        {"index": 2, "dir": c2, "summary": summary2, "gate": gate2},
+    ]
+    home = scratch / "judge"
+    prepare_home(home, session, relay)
+    done, judge = await chat(
+        session, relay, home,
+        prompts.tournament_judge_instruction(session.instruction, amap, candidates),
+        cap_sec=max(int(remaining() - JUDGE_RESERVE_SEC), 1),
+    )
+    await tournament.safe_restore(session, workdir, c1)
+    await session.log("tournament: judge done")
+    return done, judge, True
+  except (taskbridge.Cancelled, asyncio.CancelledError):
+    if archived1:
+      await tournament.safe_restore(session, workdir, c1)
+      await session.log("tournament: cancelled; restored cand_1 if workspace empty")
+    raise
 
 
 def clip(text: str, limit: int) -> str:

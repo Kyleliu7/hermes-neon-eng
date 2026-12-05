@@ -24,6 +24,7 @@ import checks  # noqa: E402
 import prescan  # noqa: E402
 import prompts  # noqa: E402
 import serve  # noqa: E402
+import tournament  # noqa: E402
 
 
 class Relay:
@@ -497,6 +498,252 @@ class LoggingWiringTest(VerifierTest):
     self.assertEqual(asyncio.run(self.old[3](s, 5)), [])
     self.assertIn("checks.py: checked 7 files, 0 defects", s.logs)
     self.assertEqual(checks.gate_summary("garbage", 2), "checked ? files, 2 defects")
+
+
+
+class LocalSession:
+  """Runs tournament commands against real temp dirs instead of a container."""
+
+  def __init__(self, tmp, out, workdir):
+    self.tmp, self.out, self.workdir = tmp, out, workdir
+    self.cancelled = asyncio.Event()
+
+  async def write_file(self, path, content):
+    pathlib.Path(self.tmp, pathlib.Path(path).name).write_text(content)
+
+  async def exec(self, command, timeout=120):
+    import shlex
+    argv = shlex.split(command)
+    argv[0], argv[1] = sys.executable, str(pathlib.Path(self.tmp, pathlib.Path(argv[1]).name))
+    env = dict(os.environ, TOURNEY_TMP=self.tmp, TOURNEY_OUT=self.out)
+    return {"output": subprocess.run(argv, capture_output=True, text=True, env=env).stdout}
+
+
+class TournamentScriptTest(unittest.TestCase):
+
+  def setUp(self):
+    self._d = tempfile.TemporaryDirectory()
+    root = pathlib.Path(self._d.name)
+    self.tmp, self.out, self.work = root / "tmp", root / "output", root / "work"
+    for p in (self.tmp, self.out, self.work / "in"):
+      p.mkdir(parents=True)
+    (self.work / "in" / "spec.pdf").write_bytes(b"%PDF-big")
+    (self.work / "notes.txt").write_text("original")
+    self.s = LocalSession(str(self.tmp), str(self.out), str(self.work))
+    self.c1, self.c2 = str(root / "cand_1"), str(root / "cand_2")
+
+  def tearDown(self):
+    self._d.cleanup()
+
+  def run_(self, coro):
+    return asyncio.run(coro)
+
+  def candidate(self, tag):
+    (self.out / "result.xlsx").write_text("xlsx-" + tag)
+    (self.work / "model.ifc").write_text("ifc-" + tag)
+    (self.work / "notes.txt").write_text("edited-" + tag)
+    (self.work / "newdir").mkdir(exist_ok=True)
+    (self.work / "newdir" / "x.py").write_text("x=1")
+    (self.tmp / "spec_suite.py").write_text("# suite " + tag)
+
+  def inputs_intact(self):
+    self.assertEqual((self.work / "in" / "spec.pdf").read_bytes(), b"%PDF-big")
+    self.assertEqual((self.work / "notes.txt").read_text(), "original")
+
+  def test_isolation_and_restore(self):
+    self.assertTrue(self.run_(tournament.snapshot_baseline(self.s, str(self.work))))
+    self.candidate("one")
+    self.assertEqual(self.run_(tournament.archive_candidate(self.s, str(self.work), self.c1)), 4)
+    # clean slate: new files gone, originals untouched or restored
+    self.assertEqual(list(self.out.iterdir()), [])
+    self.assertFalse((self.work / "model.ifc").exists())
+    self.assertFalse((self.work / "newdir").exists())
+    self.assertFalse((self.tmp / "spec_suite.py").exists())
+    self.inputs_intact()
+    self.candidate("two")
+    self.assertEqual(self.run_(tournament.archive_candidate(self.s, str(self.work), self.c2)), 4)
+    self.inputs_intact()
+    # candidates are isolated from each other
+    f1 = pathlib.Path(self.c1, "files").rglob("result.xlsx")
+    f2 = pathlib.Path(self.c2, "files").rglob("result.xlsx")
+    self.assertEqual(next(f1).read_text(), "xlsx-one")
+    self.assertEqual(next(f2).read_text(), "xlsx-two")
+    self.assertEqual(pathlib.Path(self.c1, "spec_suite.py").read_text(), "# suite one")
+    self.assertEqual(pathlib.Path(self.c2, "spec_suite.py").read_text(), "# suite two")
+    # fallback restore of candidate 1 into the empty workspace
+    self.assertEqual(self.run_(tournament.safe_restore(self.s, str(self.work), self.c1)), 4)
+    self.assertEqual((self.out / "result.xlsx").read_text(), "xlsx-one")
+    self.assertEqual((self.work / "model.ifc").read_text(), "ifc-one")
+    self.assertTrue((self.tmp / "spec_suite.py").exists())
+    # a second if-empty restore must not clobber what is there now
+    (self.out / "result.xlsx").write_text("judge")
+    self.assertEqual(self.run_(tournament.safe_restore(self.s, str(self.work), self.c2)), 0)
+    self.assertEqual((self.out / "result.xlsx").read_text(), "judge")
+
+  def test_safe_restore_works_after_cancel_and_keeps_flag(self):
+    self.run_(tournament.snapshot_baseline(self.s, str(self.work)))
+    self.candidate("one")
+    self.run_(tournament.archive_candidate(self.s, str(self.work), self.c1))
+    self.s.cancelled.set()
+    self.assertEqual(self.run_(tournament.safe_restore(self.s, str(self.work), self.c1)), 4)
+    self.assertTrue(self.s.cancelled.is_set())
+    self.assertTrue((self.out / "result.xlsx").exists())
+
+  def test_failures_never_raise_and_never_delete(self):
+    # archive without a baseline fails and leaves files alone
+    (self.out / "keep.xlsx").write_text("k")
+    self.assertEqual(self.run_(tournament.archive_candidate(self.s, str(self.work), self.c1)), -1)
+    self.assertTrue((self.out / "keep.xlsx").exists())
+    self.assertEqual(self.run_(tournament.restore_candidate(self.s, str(self.work), self.c1)), -1)
+
+    class Broken:
+      async def write_file(self, *a):
+        raise RuntimeError("boom")
+    b = Broken()
+    self.assertFalse(self.run_(tournament.snapshot_baseline(b, "/app")))
+    self.assertEqual(self.run_(tournament.archive_candidate(b, "/app", "/tmp/cand_1")), -1)
+    self.assertEqual(self.run_(tournament.safe_restore(b, "/app", "/tmp/cand_1")), -1)
+    self.assertEqual(tournament.parse_result("junk"), -1)
+
+
+class TournamentFlowTest(ServeFlowTest):
+  test_zero_request_crash_retries_once = test_crash_is_retried_only_once = None
+  test_failure_after_requests_does_not_retry = test_cancelled_does_not_retry = None
+  test_defects_trigger_one_fix_turn = test_clean_short_or_late_tasks_do_not_fix = None
+
+  def setUp(self):
+    super().setUp()
+    self.calls, self.lefts, self.archive_counts = [], [], [3, 3]
+    self.snapshot_ok = True
+    self.old_t = (tournament.snapshot_baseline, tournament.archive_candidate,
+                  tournament.restore_candidate, tournament.safe_restore)
+
+    async def snap(s, w):
+      self.calls.append("snapshot")
+      return self.snapshot_ok
+
+    async def archive(s, w, c):
+      self.calls.append("archive " + c)
+      return self.archive_counts.pop(0)
+
+    async def restore(s, w, c, only_if_empty=False):
+      self.calls.append("restore " + c)
+      return 1
+
+    async def safe(s, w, c):
+      self.calls.append("safe_restore " + c)
+      return 1
+
+    (tournament.snapshot_baseline, tournament.archive_candidate,
+     tournament.restore_candidate, tournament.safe_restore) = snap, archive, restore, safe
+
+    async def gate(*a):
+      return []
+    checks.deterministic_gate = gate
+    os.environ["ENABLE_ENG_VERIFIER"] = "1"  # must still be skipped after a judge
+
+  def tearDown(self):
+    os.environ.pop("TOURNAMENT_CANDIDATES", None)
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    (tournament.snapshot_baseline, tournament.archive_candidate,
+     tournament.restore_candidate, tournament.safe_restore) = self.old_t
+    super().tearDown()
+
+  async def fake_process(self, argv, session, on_line=None, **kw):
+    out = await super().fake_process(argv, session, on_line=on_line, **kw)
+    if self.lefts:
+      session._left = self.lefts.pop(0)
+    return out
+
+  def flow(self, session=None, n=2, runs=6):
+    os.environ["TOURNAMENT_CANDIDATES"] = str(n)
+    self.codes = [(0, 1)] * runs
+    self.texts = ["cand-one", "cand-two", "judge-final", "x", "y"]
+    session = session or FakeSession()
+    return session, asyncio.run(serve.solve(session))
+
+  def test_default_is_v4(self):
+    session, answer = self.flow(n=1)
+    self.assertEqual(self.calls, [])
+    self.assertEqual(len(self.runs), 2)  # worker + verifier (v4)
+    self.assertNotIn("CANDIDATE 1", self.runs[0])
+    self.assertFalse(any(l.startswith("tournament") for l in session.logs))
+
+  def test_two_candidates_then_judge(self):
+    session, answer = self.flow()
+    self.assertEqual(len(self.runs), 3)  # no verifier after the judge
+    self.assertIn("Conservative Code-First", self.runs[0])
+    self.assertIn("Independent Alternative", self.runs[1])
+    self.assertNotIn("CANDIDATE 2", self.runs[0])
+    self.assertIn("Tournament Judge", self.runs[2])
+    self.assertIn("cand-one", self.runs[2])
+    self.assertIn("cand-two", self.runs[2])
+    self.assertEqual(self.calls[0], "snapshot")
+    self.assertEqual(self.calls[1:3], ["archive /tmp/cand_1", "archive /tmp/cand_2"])
+    self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
+    self.assertEqual(answer, "judge-final")
+    for line in ("tournament: cand_1 done", "tournament: cand_2 done", "tournament: judge done"):
+      self.assertTrue(any(l.startswith(line) for l in session.logs), line)
+
+  def test_short_task_or_low_time_is_single_candidate(self):
+    for session in (FakeSession(timeout=600), FakeSession(left=2300)):
+      self.runs.clear()
+      self.flow(session)
+      self.assertEqual(self.calls, [])
+      self.assertNotIn("CANDIDATE", self.runs[0])
+
+  def test_time_runs_out_after_candidate_one(self):
+    self.lefts = [1000]
+    session, answer = self.flow()
+    self.assertEqual(self.calls, ["snapshot"])  # nothing archived, nothing cleaned
+    self.assertEqual(answer, "cand-one")
+    self.assertTrue(any("single candidate" in l for l in session.logs))
+
+  def test_snapshot_failure_falls_back_to_v4(self):
+    self.snapshot_ok = False
+    session, _ = self.flow()
+    self.assertEqual(self.calls, ["snapshot"])
+    self.assertNotIn("CANDIDATE", self.runs[0])
+
+  def test_empty_candidate_two_restores_candidate_one(self):
+    self.archive_counts = [3, 0]
+    _, answer = self.flow()
+    self.assertIn("restore /tmp/cand_1", self.calls)
+    self.assertNotIn("Tournament Judge", "".join(self.runs))
+    self.assertEqual(answer, "cand-one")
+
+  def test_cancel_during_candidate_two_restores_candidate_one(self):
+    async def archive(s, w, c):
+      self.calls.append("archive " + c)
+      if c.endswith("2"):
+        raise serve.taskbridge.Cancelled()
+      return 3
+    tournament.archive_candidate = archive
+    with self.assertRaises(serve.taskbridge.Cancelled):
+      self.flow()
+    self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
+
+
+class JudgePromptTest(unittest.TestCase):
+
+  def test_strategy_notes_differ(self):
+    one, two = prompts.candidate_strategy_note(1), prompts.candidate_strategy_note(2)
+    self.assertIn("Conservative Code-First", one)
+    self.assertIn("G=1", one)
+    self.assertIn("Independent Alternative", two)
+    self.assertIn("O'", two)
+    self.assertEqual(prompts.candidate_strategy_note(3), "")
+
+  def test_judge_instruction(self):
+    cands = [{"index": 1, "dir": "/tmp/cand_1", "summary": "S1", "gate": []},
+             {"index": 2, "dir": "/tmp/cand_2", "summary": "S2", "gate": ["/output/a.xlsx: is empty"]}]
+    text = prompts.tournament_judge_instruction("TASKTEXT", "MAPTEXT", cands)
+    for word in ("TASKTEXT", "MAPTEXT", "/tmp/cand_1", "/tmp/cand_2", "/tmp/judge_audit.py",
+                 "DISAGREEMENTS", "spec_suite.py", "S1", "S2", "a.xlsx: is empty", "clean",
+                 "synthesize", "verified margins"):
+      self.assertIn(word, text)
+    self.assertNotIn("MAPTEXT", prompts.tournament_judge_instruction("T", "", cands))
+    self.assertNotIn("artifacts/", text + prompts.candidate_strategy_note(1) + tournament.TOURNEY_SCRIPT)
 
 
 if __name__ == "__main__":

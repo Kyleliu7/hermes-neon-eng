@@ -37,6 +37,15 @@ handled by `taskbridge.py`.
   `/tmp/spec_suite.py` for missing constraints; the repair turn must extend it and re-run it in full.
 - **Logging:** `serve.log` gets the pre-scan size, the verifier verdict and a truncated report,
   and `checks.py: checked N files, M defects` after each deliverable gate.
+- **Tournament (v5, opt-in):** `TOURNAMENT_CANDIDATES=2` on full tasks with > 2400 s left runs
+  two isolated candidates (Conservative Code-First vs Independent Alternative / Optimization-First,
+  each <= min(35% of remaining, 3600 s)), then a fresh-context Adversarial Judge & Synthesizer that
+  cross-tests both spec suites in `/tmp/judge_audit.py` and writes the final deliverables, then the
+  deliverable gate (+1 format fix). `tournament.py` records a `(path, mtime, size)` baseline (no
+  input copying), archives only new/modified deliverables to `/tmp/cand_1|2`, and cleans the slate.
+  Any snapshot/archive failure, low time or empty candidate falls back to the v4 flow; a cancel
+  after candidate 1 restores `/tmp/cand_1` if the workspace is empty. Default `1` = v4 unchanged.
+  Progress is logged as `tournament: cand_1 done`, `cand_2 done`, `judge done`.
 
 ## Files
 
@@ -47,6 +56,7 @@ handled by `taskbridge.py`.
 | `prescan.py` | Pre-scan script + `authority_map()` run before the worker |
 | `prompts.py` | **Seam:** `build_instruction()`, `verifier_instruction()`, `repair_from_review_instruction()`; `ENGINEERING_NOTES` playbook, added only when the time limit is >= 900 s |
 | `checks.py` | **Seam:** `final_answer()`, `parse_verdict()` plus `deterministic_gate()`, a stdlib-only deliverable check run in the task container |
+| `tournament.py` | Stdlib-only baseline / archive / restore helper for the best-of-2 tournament |
 | `taskbridge.py` | Serve protocol, relay, MCP passthrough (unchanged from the sample) |
 | `task_env/` | Hermes plugin that runs commands in the task container (unchanged) |
 | `tests/test_entry.py` | Offline tests: `python -m unittest discover -s tests` |
