@@ -19,12 +19,17 @@ handled by `taskbridge.py`.
   (Hermes v0.22.2's intermittent `_DeadlockError`), it is run once more after a
   short pause.
 - **Pre-scan (`prescan.py`):** on full tasks (>= 900 s) a stdlib-only script run in the
-  container lists input files by type, sorts `.eml` oldest -> newest, lists `.xlsx` sheet
-  names and flags revision markers; the bounded (< 6 KB) *Chronological Authority Map* is
+  container lists input files by type, sorts `.eml` oldest -> newest with Date, From, To,
+  optional Cc and Subject, lists `.xlsx` sheet names and flags revision markers.
+  The *Chronological Authority Map* is limited to 5,500 characters and
   added to the worker, verifier and repair instructions. Any error yields an empty map.
 - **Playbook:** full tasks get a 4-phase prompt: authority + executable `/tmp/spec_suite.py`,
-  feasible first (0 FAIL), parametric optimization against the suite, assemble + audit.
-  Short `kit check` stages (< 900 s) skip the pre-scan, playbook, gate and verifier.
+  feasible first (0 FAIL), optimization and final audit. After feasibility,
+  `/tmp/optimize.py` ranks the five biggest cost or objective drivers and sweeps
+  them against the suite. The worker, verifier and judge cross-check summary
+  figures against raw data, audit routing and revisions, and issue a HOLD for
+  unresolved governing discrepancies or broken hold points.
+  Short `kit check` stages (< 900 s) skip the pre-scan, playbook, tournament, gate and verifier.
 - **Deliverable gate:** on full tasks with > 180 s left, a zero-model-call script
   checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
   pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair
@@ -37,15 +42,16 @@ handled by `taskbridge.py`.
   `/tmp/spec_suite.py` for missing constraints; the repair turn must extend it and re-run it in full.
 - **Logging:** `serve.log` gets the pre-scan size, the verifier verdict and a truncated report,
   and `checks.py: checked N files, M defects` after each deliverable gate.
-- **Tournament (v5, opt-in):** `TOURNAMENT_CANDIDATES=2` on full tasks with > 2400 s left runs
+- **Tournament:** The submission sets `TOURNAMENT_CANDIDATES=2`. Full tasks with > 2400 s left run
   two isolated candidates (Conservative Code-First vs Independent Alternative / Optimization-First,
   each <= min(35% of remaining, 3600 s)), then a fresh-context Adversarial Judge & Synthesizer that
   cross-tests both spec suites in `/tmp/judge_audit.py` and writes the final deliverables, then the
   deliverable gate (+1 format fix). `tournament.py` records a `(path, mtime, size)` baseline (no
   input copying), archives only new/modified deliverables to `/tmp/cand_1|2`, and cleans the slate.
   Any snapshot/archive failure, low time or empty candidate falls back to the v4 flow; a cancel
-  after candidate 1 restores `/tmp/cand_1` if the workspace is empty. Default `1` = v4 unchanged.
-  Progress is logged as `tournament: cand_1 done`, `cand_2 done`, `judge done`.
+  after candidate 1 restores `/tmp/cand_1` if the workspace is empty. Set
+  `TOURNAMENT_CANDIDATES=1` in the serve environment for a single candidate.
+  Progress is logged as `tournament: cand_1 done`, `tournament: cand_2 done` and `tournament: judge done`.
 
 ## Files
 
@@ -70,5 +76,5 @@ handled by `taskbridge.py`.
 - The `anthropic` provider branch, `ANTHROPIC_*` variables, the `--extra anthropic`
   install, the Claude context-window constant and max-effort selection.
 - Per-model effort table: effort is `high` (Gemini's top level); set
-  `REASONING_EFFORT` to override.
+  `REASONING_EFFORT` to override, for example `max` when the selected model supports it.
 - `CONTEXT_LENGTH` is optional: set it only if Hermes guesses Neon's window too small.

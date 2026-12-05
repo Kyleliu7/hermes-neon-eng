@@ -10,3 +10,5 @@ install: >-
   uv sync --locked --no-dev --extra mcp --python 3.14
   && /opt/harness/venv/bin/python -m compileall -q -j 0 /opt/harness/hermes
 serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  TOURNAMENT_CANDIDATES: "2"

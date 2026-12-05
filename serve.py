@@ -59,7 +59,7 @@ VERIFY_MAX_SEC = 1800
 REPORT_LOG_CHARS = 1500
 REPAIR_MIN_SEC = 420
 REPAIR_RESERVE_SEC = 180
-# best-of-2 tournament (v5): TOURNAMENT_CANDIDATES=2 turns it on
+# Best-of-2 tournament. The submission manifest enables it for full tasks.
 TOURNAMENT_ENV = "TOURNAMENT_CANDIDATES"
 TOURNAMENT_MIN_REMAINING_SEC = 2400
 TOURNAMENT_SHARE = 0.35
@@ -129,7 +129,7 @@ HIDDEN_ENV_PREFIXES = (
 
 def reasoning_effort() -> str:
   """Returns the reasoning level hermes asks the model for."""
-  return os.environ.get("REASONING_EFFORT") or DEFAULT_EFFORT
+  return os.environ.get("REASONING_EFFORT", "").strip() or DEFAULT_EFFORT
 
 
 def run_budget(left: float) -> int:
@@ -485,9 +485,10 @@ async def run_tournament(
         session, relay, home,
         base + NOTE_SEP + prompts.candidate_strategy_note(1), cap_sec=cap,
     )
+    await session.log("tournament: cand_1 done")
     summary1 = ev1.answer or session.final_message
     if session.cancelled.is_set() or remaining() <= TOURNAMENT_NEXT_MIN_SEC:
-      await session.log("tournament: cand_1 done; too little time, single candidate")
+      await session.log("tournament: too little time or cancelled; single candidate")
       return done1, ev1, False
     gate1 = await checks.deterministic_gate(session, time.monotonic() - started)
     n1 = await tournament.archive_candidate(session, workdir, c1)
@@ -495,7 +496,6 @@ async def run_tournament(
       await session.log(f"tournament: cand_1 archive gave {n1}; single candidate")
       return done1, ev1, False
     archived1 = True
-    await session.log(f"tournament: cand_1 done ({n1} files)")
     cap = min(int(remaining() * TOURNAMENT_SHARE), TOURNAMENT_MAX_SEC)
     home = scratch / "cand2"
     prepare_home(home, session, relay)
@@ -503,10 +503,10 @@ async def run_tournament(
         session, relay, home,
         base + NOTE_SEP + prompts.candidate_strategy_note(2), cap_sec=cap,
     )
+    await session.log("tournament: cand_2 done")
     summary2 = ev2.answer or session.final_message
     gate2 = await checks.deterministic_gate(session, time.monotonic() - started)
     n2 = await tournament.archive_candidate(session, workdir, c2)
-    await session.log(f"tournament: cand_2 done ({n2} files)")
     if n2 <= 0 or remaining() <= JUDGE_MIN_SEC or session.cancelled.is_set():
       await tournament.restore_candidate(session, workdir, c1)
       await session.log("tournament: restored cand_1; single candidate")

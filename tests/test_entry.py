@@ -11,6 +11,7 @@ import tempfile
 import types
 import unittest
 import zipfile
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -52,13 +53,20 @@ class ConfigTest(unittest.TestCase):
     self.assertNotIn("anthropic", cfg["providers"])
 
   def test_task_pieces(self):
-    cfg = serve.hermes_config(session([{"name": "tools"}]), Relay())
+    with mock.patch.dict(os.environ, REASONING_EFFORT=""):
+      cfg = serve.hermes_config(session([{"name": "tools"}]), Relay())
     self.assertEqual(cfg["terminal"]["backend"], "task")
     self.assertEqual(cfg["agent"]["reasoning_effort"], "high")
     self.assertTrue(cfg["compression"]["enabled"])
     self.assertEqual(cfg["plugins"]["enabled"], ["task_env"])
     self.assertEqual(cfg["mcp_servers"]["tools"]["url"], "http://127.0.0.1:1/mcp/tools")
     self.assertEqual(cfg["auxiliary"]["compression"]["base_url"], "http://gateway.test/v1")
+
+  def test_max_reasoning_effort_override(self):
+    with mock.patch.dict(os.environ, MODEL_NAME="stealth/tinsel-alpha", REASONING_EFFORT="max"):
+      cfg = serve.hermes_config(session(), Relay())
+    self.assertEqual(cfg["model"]["default"], "stealth/tinsel-alpha")
+    self.assertEqual(cfg["agent"]["reasoning_effort"], "max")
 
   def test_context_length_is_opt_in(self):
     self.assertNotIn("context_length", serve.model_config()["model"])
@@ -346,14 +354,10 @@ class PrescanTest(unittest.TestCase):
         p = pathlib.Path(d, name)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data if isinstance(data, bytes) else data.encode())
-      script = pathlib.Path(d, "..", "prescan_test.py").resolve()
-      script.write_text(prescan.SCAN_SCRIPT)
-      try:
-        out = subprocess.run([sys.executable, str(script), d, str(limit)],
-                             capture_output=True, text=True, check=True).stdout
-      finally:
-        script.unlink()
-    return out
+      out = subprocess.run([sys.executable, "-c", prescan.SCAN_SCRIPT, d, str(limit)],
+                           capture_output=True, check=True).stdout
+    self.assertNotIn(b"\r", out)
+    return out.decode("utf-8")
 
   def test_eml_sorted_oldest_first(self):
     out = self.scan({
@@ -361,9 +365,20 @@ class PrescanTest(unittest.TestCase):
         "old.eml": EML.format(d="Mon, 03 Feb 2025 09:00:00 +0000", s="Kickoff", b="hi"),
     })
     self.assertLess(out.index("Kickoff"), out.index("Addendum"))
-    self.assertIn("2025-02-03 09:00", out)
+    self.assertIn("Date: 2025-02-03 09:00 | From: a@x.test | To:  | Subject: Kickoff", out)
     self.assertIn("mentions: supersedes", out)
-    self.assertIn("NEWER email overrides", out)
+    self.assertNotIn("Cc:", out)
+
+  def test_eml_routing_and_folded_cc_truncation(self):
+    message = (
+        "Date: Wed, 05 Mar 2025 09:00:00 +0000\r\n"
+        "From: origin@example.test\r\nTo: recipient@example.test\r\n"
+        "Cc: reviewer@example.test,\r\n " + "x" * 100 + "@example.test\r\n"
+        "Subject: Revision\r\n\r\n"
+    )
+    out = self.scan({"routing.eml": message})
+    self.assertIn("From: origin@example.test | To: recipient@example.test", out)
+    self.assertIn("Cc: reviewer@example.test... | Subject: Revision", out)
 
   def test_xlsx_sheets_and_revision_flags(self):
     wb = '<workbook xmlns="urn:x"><sheets><sheet name="Loads_Rev2"/><sheet name="BOM"/></sheets></workbook>'
@@ -380,18 +395,20 @@ class PrescanTest(unittest.TestCase):
     self.assertNotIn("bad.xlsx:", out.split("Workbook sheets:")[1])
 
   def test_output_is_bounded(self):
-    files = {f"doc_v{i}_{'x' * 40}.pdf": b"%PDF" for i in range(400)}
+    files = {f"doc_v{i}_{'x' * 120}.pdf": b"%PDF" for i in range(400)}
     out = self.scan(files)
-    self.assertLess(len(out.encode()), 6 * 1024)
-    out = self.scan(files, limit=800)
-    self.assertLessEqual(len(out), 900)
-    self.assertIn("truncated", out)
+    self.assertLessEqual(len(out), 5500)
+    for limit in (800, 7000):
+      out = self.scan(files, limit=limit)
+      self.assertLessEqual(len(out), min(limit, 5500))
+      self.assertIn("truncated", out)
 
   def test_clean_bounds_and_rejects_garbage(self):
     self.assertEqual(prescan.clean("Traceback boom"), "")
     self.assertEqual(prescan.clean(None), "")
     big = "PROJECT INVENTORY\n" + "line\n" * 5000
-    self.assertLess(len(prescan.clean(big)), 6 * 1024)
+    self.assertLessEqual(len(prescan.clean(big)), 5500)
+    self.assertEqual(prescan.clean("PROJECT INVENTORY\r\nline"), "PROJECT INVENTORY\nline")
 
   def test_authority_map_fallbacks(self):
     class S:
@@ -683,14 +700,19 @@ class TournamentFlowTest(ServeFlowTest):
     self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
     self.assertEqual(answer, "judge-final")
     for line in ("tournament: cand_1 done", "tournament: cand_2 done", "tournament: judge done"):
-      self.assertTrue(any(l.startswith(line) for l in session.logs), line)
+      self.assertIn(line, session.logs)
 
-  def test_short_task_or_low_time_is_single_candidate(self):
-    for session in (FakeSession(timeout=600), FakeSession(left=2300)):
-      self.runs.clear()
-      self.flow(session)
-      self.assertEqual(self.calls, [])
-      self.assertNotIn("CANDIDATE", self.runs[0])
+  def test_short_task_skips_tournament_with_two_candidates_configured(self):
+    self.assertIn('TOURNAMENT_CANDIDATES: "2"', (ROOT / "submission.yaml").read_text())
+    session, _ = self.flow(FakeSession(timeout=899, left=3000))
+    self.assertEqual(self.calls, [])
+    self.assertEqual(self.runs, [session.instruction])
+    self.assertFalse(any(l.startswith("tournament:") for l in session.logs))
+
+  def test_full_task_with_low_time_is_single_candidate(self):
+    self.flow(FakeSession(left=2300))
+    self.assertEqual(self.calls, [])
+    self.assertNotIn("CANDIDATE", self.runs[0])
 
   def test_time_runs_out_after_candidate_one(self):
     self.lefts = [1000]
@@ -725,6 +747,25 @@ class TournamentFlowTest(ServeFlowTest):
 
 
 class JudgePromptTest(unittest.TestCase):
+  def test_pareto_optimization_after_feasibility(self):
+    for prompt in (prompts.ENGINEERING_NOTES, prompts.candidate_strategy_note(2),
+                   prompts.tournament_judge_instruction("task", "", [])):
+      for phrase in ("After G = 1", "/tmp/optimize.py", "top 5 cost/objective drivers",
+                     "parametric/discrete sweep", "/tmp/spec_suite.py",
+                     "100%", "cost/objective bound", "no further feasible improvement"):
+        self.assertIn(phrase, prompt)
+
+  def test_forensic_audit_and_hold(self):
+    verifier = prompts.verifier_instruction("task", "worker summary")
+    for prompt in (prompts.ENGINEERING_NOTES, verifier,
+                   prompts.tournament_judge_instruction("task", "", [])):
+      for phrase in ("every quoted parameter or measurement", "raw source data",
+                     "From / To / Cc", "revision dates and addenda", "HOLD / conditional hold",
+                     "governing-parameter conflicts", "unverified lab/field discrepancies",
+                     "broken hold-point procedures", "verified before release"):
+        self.assertIn(phrase, prompt)
+    self.assertIn("use `VERDICT: FAIL` while it remains", verifier)
+
 
   def test_strategy_notes_differ(self):
     one, two = prompts.candidate_strategy_note(1), prompts.candidate_strategy_note(2)

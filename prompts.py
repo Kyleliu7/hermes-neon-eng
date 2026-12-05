@@ -9,27 +9,46 @@ Keep the notes short, because they are read on every full task.
 # Tasks with at least this many seconds are full engineering tasks.
 FULL_TASK_SEC = 900
 
-ENGINEERING_NOTES = """Engineering playbook (general; the task text below always wins):
+OPTIMIZATION = """After G = 1 feasibility (all hard assertions passing), write and run a fresh
+`/tmp/optimize.py` in Python. Break down total cost or the primary objective by
+component or line item and print the top 5 cost/objective drivers (or all if
+fewer exist). Run a parametric/discrete sweep over those drivers against
+`/tmp/spec_suite.py` to improve O'. Tighten over-conservative margins where
+appropriate, such as moving utilization closer to allowable limits. Keep 100%
+of hard assertions passing. Continue until any stated cost/objective bound is
+met or no further feasible improvement exists within the supported search
+space. Track the objective bound separately during the search if the initial
+feasible design misses it. Verify the final bound and report any shortfall."""
+
+FORENSIC_AUDIT = """Cross-check every quoted parameter or measurement in summary reports against
+raw source data (.xlsx, .csv, lab tables or drawings). Use governing raw data
+when a narrative summary disagrees. Audit .eml routing (From / To / Cc),
+revision dates and addenda for procedural or chain-of-custody discrepancies.
+Verify authority and applicability before treating a newer record as controlling.
+Issue a HOLD / conditional hold for unresolved governing-parameter conflicts,
+unverified lab/field discrepancies or broken hold-point procedures. State what
+must be resolved and verified before release. Never approve while a hold remains."""
+
+ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
 
 Phase 1 - Authority and spec-as-code. Read every input file that could matter
 (PDF, .xlsx, .docx, .eml, drawings/CAD, data). Use the Chronological Authority
-Map if given: newer emails and revisions override older ones; ignore superseded
-or draft distractors, and note file, sheet/page and date for each input number.
+Map if given to trace revisions, and note file, sheet/page and date for each
+input number.
+{FORENSIC_AUDIT}
 Before designing, write an executable constraint suite `/tmp/spec_suite.py`
 (scratch only, never in a deliverable folder): explicit assertions plus numeric
-margin printouts for EVERY hard safety/code/feasibility constraint, unit, load
-case or scenario, required output path/format, and stated cost/objective bound.
-It prints one PASS/FAIL line per check and a final `N FAIL` count.
+margin printouts for EVERY HARD safety/code/feasibility constraint, unit, load
+case or scenario and required output path/format. Include a separate check for
+any stated cost/objective bound. Print one PASS/FAIL line per check and a final
+`N FAIL` count for the hard feasibility assertions.
 
 Phase 2 - Feasible first. Solve in Python (numpy, scipy, pandas; explicit
 units, no mental arithmetic). Save a deliverable, then run `/tmp/spec_suite.py`
 until ALL hard constraints pass in ALL scenarios (0 FAIL).
 
-Phase 3 - Parametric optimization. Once feasible, write a short sweep or
-optimizer (grid/discrete search or scipy.optimize over the main design
-variables) that tests cheaper/better alternatives against `/tmp/spec_suite.py`.
-Keep only changes where every assertion still passes; never trade a HARD
-constraint for the objective.
+Phase 3 - Pareto parametric optimization (O').
+{OPTIMIZATION}
 
 Phase 4 - Assemble and audit. Build the deliverables at their exact required
 paths (non-empty, valid format, no formula errors, no NaN/Inf), make numbers in
@@ -88,8 +107,9 @@ summary and do not modify any deliverable.
 
 1. Re-read the original task and scan every project input file (PDF, .eml
    emails, .xlsx, .docx, drawings/CAD, data). Check the Chronological Authority
-   Map (if given) for superseded revisions and newer emails that override
-   older inputs, and for missed requirements, edge-case scenarios or load cases.
+   Map (if given) for superseded revisions and missed requirements, edge-case
+   scenarios or load cases.
+{FORENSIC_AUDIT}
 2. Open the actual saved deliverables in /output and the working directory.
 3. Read the worker's `/tmp/spec_suite.py` (if it exists) and look for MISSING
    constraints or scenarios, wrong formulas or units, loose margins and
@@ -98,7 +118,8 @@ summary and do not modify any deliverable.
    folder). Recompute the key numbers independently and test EVERY hard safety,
    code and feasibility constraint across EVERY applicable scenario or load
    case, plus any stated cost or objective bound.
-5. End with a final line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
+5. Report any HOLD / conditional hold and use `VERDICT: FAIL` while it remains.
+   End with a verdict line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
    a concise numbered list of exact engineering defects, missed constraints,
    failing scenarios and concrete optimization/repair actions.
 
@@ -146,12 +167,12 @@ objective; only then tighten the design, never at the expense of a constraint.
 Another engineer works independently on the same task, so make your assumptions
 explicit in `/tmp/constraints.md` (one line each: value, unit, source)."""
   if index == 2:
-    return """=== CANDIDATE 2 STRATEGY: Independent Alternative & Optimization-First Engineer ===
+    return f"""=== CANDIDATE 2 STRATEGY: Independent Alternative & Optimization-First Engineer ===
 Derive the problem completely from scratch. Challenge implicit assumptions and
 edge-case definitions (boundary conditions, load combinations, revision
-overrides, unit conventions), then aggressively optimize the stated objective
-(O') with a Python parametric search while keeping EVERY hard constraint
-passing. Another engineer works independently on the same task, so make your
+overrides, unit conventions), then establish feasibility before optimizing.
+{OPTIMIZATION}
+Another engineer works independently on the same task, so make your
 assumptions explicit in `/tmp/constraints.md` (one line each: value, unit,
 source)."""
   return ""
@@ -188,7 +209,8 @@ write the final deliverables there. Do not trust either summary.
 
 1. Re-read the original task and scan every project input file (PDF, .eml,
    .xlsx, .docx, drawings/CAD, data). Use the Chronological Authority Map (if
-   given): newer emails and revisions override older inputs.
+   given) to trace governing inputs.
+{FORENSIC_AUDIT}
 2. Compare Candidate 1 and Candidate 2 side by side: their deliverables and
    their /tmp/cand_*/spec_suite.py. Hunt for DISAGREEMENTS in assumptions,
    formulas, units, constraint coverage, scenarios, and objective/cost values.
@@ -198,12 +220,16 @@ write the final deliverables there. Do not trust either summary.
    hard safety, code and feasibility constraint in EVERY scenario or load case.
 4. Select the superior compliant candidate, or synthesize the best verified
    parts of both (e.g. stricter physics from one, tighter cost from the other).
+   Build a unified `/tmp/spec_suite.py` for the selected design from the
+   independently validated checks.
+{OPTIMIZATION}
    Write the final verified deliverables to the exact required output paths in
    /output and the working directory: valid format, non-empty, no formula
    errors, no NaN/Inf, memo/BOM numbers matching the code. Never trade a hard
    constraint for the objective; re-run `/tmp/judge_audit.py` on the final files.
-5. End with a clear final summary: which candidate or synthesis won, why, and
-   the verified margins across all hard constraints.
+5. End with the selected candidate or synthesis, why it was selected, the
+   verified margins across all hard constraints, and any HOLD / conditional
+   hold with its release conditions.
 
 === CANDIDATES ===
 {listing}

@@ -14,13 +14,14 @@ import shlex
 from typing import Any
 
 SCAN_PATH = "/tmp/_prescan.py"
-MAX_CHARS = 5500  # the printed map is always under 6 KB
+MAX_CHARS = 5500
+TRUNCATED = "\n  ... (truncated)"
 
 SCAN_SCRIPT = r'''
 import datetime, email.parser, email.policy, email.utils, os, re, sys, zipfile
 import xml.etree.ElementTree as ET
 
-root, LIMIT = sys.argv[1], int(sys.argv[2])
+root, LIMIT = sys.argv[1], max(0, min(int(sys.argv[2]), 5500))
 SKIP = {"node_modules", "__pycache__", "site-packages"}
 MAX_FILES, MAX_PER_TYPE, MAX_EML = 600, 25, 40
 REV = re.compile(
@@ -49,6 +50,16 @@ def rel(p):
   return p if r.startswith("..") else r
 
 
+def header(msg, name, width):
+  value = " ".join(str(msg.get(name) or "").split())
+  if len(value) > width:
+    prefix = value[:width - 3]
+    if name in ("To", "Cc") and "," in prefix:
+      prefix = prefix.rsplit(",", 1)[0]
+    value = prefix.rstrip() + "..."
+  return value
+
+
 def eml_info(p):
   try:
     with open(p, "rb") as fh:
@@ -68,10 +79,12 @@ def eml_info(p):
     except Exception:
       pass
     hint = BODY_HINT.search(str(body)[:20000])
-    return (key or raw[:30] or "undated", str(msg.get("From") or "")[:40],
-            str(msg.get("Subject") or "")[:70], hint.group(1).lower() if hint else "")
+    return (key or header(msg, "Date", 30) or "undated",
+            header(msg, "From", 60), header(msg, "To", 100),
+            header(msg, "Cc", 100), header(msg, "Subject", 70),
+            hint.group(1).lower() if hint else "")
   except Exception:
-    return ("unreadable", "", "", "")
+    return ("unreadable", "", "", "", "", "")
 
 
 def xlsx_sheets(p):
@@ -106,15 +119,12 @@ out = ["PROJECT INVENTORY & CHRONOLOGICAL AUTHORITY MAP (automatic pre-scan)"]
 total = sum(len(v) for v in groups.values())
 out.append("Files by type (%d): " % total + ", ".join(
     "%s x%d" % (k, len(v)) for k, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))))
-for ext, paths in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-  shown = [rel(x) for x in paths[:MAX_PER_TYPE]]
-  more = len(paths) - len(shown)
-  out.append("  %s: %s%s" % (ext, "; ".join(shown), " (+%d more)" % more if more > 0 else ""))
 if emls:
-  out.append("Emails, oldest -> newest (NEWER email overrides/amends OLDER; last = most authoritative):")
-  for i, ((when, frm, subj, hint), path) in enumerate(sorted(emls, key=lambda e: (e[0][0], e[1])), 1):
-    out.append("  %d. %s | %s | %s | %s%s" % (
-        i, when, frm, subj, path, " | mentions: " + hint if hint else ""))
+  out.append("Emails, oldest -> newest (check routing and whether later messages supersede earlier ones):")
+  for i, ((when, frm, to, cc, subj, hint), path) in enumerate(sorted(emls, key=lambda e: (e[0][0], e[1])), 1):
+    cc_field = " | Cc: " + cc if cc else ""
+    out.append("  %d. Date: %s | From: %s | To: %s%s | Subject: %s | %s%s" % (
+        i, when, frm, to, cc_field, subj, path, " | mentions: " + hint if hint else ""))
 if sheets:
   out.append("Workbook sheets:")
   for path, names in sheets:
@@ -123,21 +133,26 @@ if flags:
   out.append("Revision/status markers (check which is latest; ignore superseded/draft duplicates):")
   for path, marks in flags[:30]:
     out.append("  %s -> %s" % (path, ", ".join(marks[:6])))
-text = "\n".join(out)
+for ext, paths in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+  shown = [rel(x) for x in paths[:MAX_PER_TYPE]]
+  more = len(paths) - len(shown)
+  out.append("  %s: %s%s" % (ext, "; ".join(shown), " (+%d more)" % more if more > 0 else ""))
+text = "\n".join(out).replace("\r", "")
 if len(text) > LIMIT:
-  text = text[:LIMIT].rsplit("\n", 1)[0] + "\n  ... (truncated)"
-print(text)
+  marker = "\n  ... (truncated)"
+  text = text[:max(0, LIMIT - len(marker))].rsplit("\n", 1)[0] + marker
+sys.stdout.buffer.write(text[:LIMIT].encode("utf-8", errors="replace"))
 '''
 
 
 def clean(text: Any) -> str:
   """Returns a scan result trimmed to `MAX_CHARS` (never raises)."""
   try:
-    text = str(text or "").strip()
+    text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text.startswith("PROJECT INVENTORY"):
       return ""
     if len(text) > MAX_CHARS:
-      text = text[:MAX_CHARS].rsplit("\n", 1)[0] + "\n  ... (truncated)"
+      text = text[:MAX_CHARS - len(TRUNCATED)].rsplit("\n", 1)[0] + TRUNCATED
     return text
   except Exception:  # pylint: disable=broad-exception-caught
     return ""
