@@ -32,6 +32,7 @@ import time
 from typing import Any
 
 import checks
+import prescan
 import prompts
 import taskbridge
 
@@ -53,6 +54,8 @@ FIX_MIN_SEC = 300
 VERIFY_MIN_REMAINING_SEC = 600
 VERIFY_SHARE = 0.35
 VERIFY_MAX_SEC = 1800
+# verifier report lines kept in serve.log
+REPORT_LOG_CHARS = 1500
 REPAIR_MIN_SEC = 420
 REPAIR_RESERVE_SEC = 180
 # Gemini is reached through the gateway's OpenAI Chat Completions endpoint
@@ -390,16 +393,19 @@ async def solve(session: taskbridge.Session) -> str:
     home = pathlib.Path(scratch) / "worker"
     async with taskbridge.Relay(session) as relay:
       prepare_home(home, session, relay)
+      amap = await prescan.authority_map(session, timeout)
+      if amap:
+        await session.log(f"prescan: authority map {len(amap)} chars")
       done, events = await chat(
           session,
           relay,
           home,
-          prompts.build_instruction(session.instruction, timeout),
+          prompts.build_instruction(session.instruction, timeout, amap),
       )
       if full:
         await repair(session, relay, home, started)
         revised = await verify(
-            session, relay, pathlib.Path(scratch), started, events
+            session, relay, pathlib.Path(scratch), started, events, amap
         )
         if revised:
           events.result = {"text": revised}
@@ -410,6 +416,14 @@ async def solve(session: taskbridge.Session) -> str:
   for warning in warnings:
     await session.log(f"check: {warning}")
   return answer
+
+
+def clip(text: str, limit: int) -> str:
+  """Returns `text` on one bounded line, cut cleanly with a size note."""
+  text = " ".join((text or "").split())
+  if len(text) <= limit:
+    return text
+  return f"{text[:limit].rstrip()} ... [truncated, {len(text)} chars]"
 
 
 async def repair(
@@ -444,6 +458,7 @@ async def verify(
     scratch: pathlib.Path,
     started: float,
     worker: Events,
+    amap: str = "",
 ) -> str:
   """Runs a fresh-context peer review and at most one repair turn on FAIL.
 
@@ -467,12 +482,13 @@ async def verify(
       session,
       relay,
       home,
-      prompts.verifier_instruction(session.instruction, summary),
+      prompts.verifier_instruction(session.instruction, summary, amap),
       cap_sec=cap,
   )
   report = review.answer or session.final_message
   verdict, _ = checks.parse_verdict(report)
   await session.log(f"verifier verdict: {verdict}")
+  await session.log("verifier report: " + clip(report, REPORT_LOG_CHARS))
   if (
       verdict != "FAIL"
       or session.cancelled.is_set()
@@ -485,7 +501,9 @@ async def verify(
       session,
       relay,
       home,
-      prompts.repair_from_review_instruction(session.instruction, report),
+      prompts.repair_from_review_instruction(
+          session.instruction, report, amap
+      ),
       cap_sec=max(int(remaining() - REPAIR_RESERVE_SEC), 1),
   )
   if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():

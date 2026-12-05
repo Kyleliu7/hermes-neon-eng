@@ -21,6 +21,7 @@ os.environ.update(
 )
 
 import checks  # noqa: E402
+import prescan  # noqa: E402
 import prompts  # noqa: E402
 import serve  # noqa: E402
 
@@ -90,7 +91,7 @@ class SeamTest(unittest.TestCase):
     out = prompts.build_instruction("do it", 900)
     self.assertTrue(out.startswith(prompts.ENGINEERING_NOTES.strip()))
     self.assertTrue(out.endswith("do it"))
-    for word in ("/tmp/constraints.md", "HARD", "NaN"):
+    for word in ("/tmp/spec_suite.py", "HARD", "NaN", "Phase 3", "Phase 4"):
       self.assertIn(word, out)
 
   def test_checks_never_empty_and_never_raise(self):
@@ -331,6 +332,171 @@ class VerifierTest(ServeFlowTest):
   def test_fail_without_time_does_not_repair(self):
     self.run_flow(FakeSession(left=500), ["w", "VERDICT: FAIL"])
     self.assertEqual(len(self.runs), 1)
+
+
+EML = "Date: {d}\nFrom: a@x.test\nSubject: {s}\n\n{b}"
+
+
+class PrescanTest(unittest.TestCase):
+
+  def scan(self, files, limit=prescan.MAX_CHARS):
+    with tempfile.TemporaryDirectory() as d:
+      for name, data in files.items():
+        p = pathlib.Path(d, name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode())
+      script = pathlib.Path(d, "..", "prescan_test.py").resolve()
+      script.write_text(prescan.SCAN_SCRIPT)
+      try:
+        out = subprocess.run([sys.executable, str(script), d, str(limit)],
+                             capture_output=True, text=True, check=True).stdout
+      finally:
+        script.unlink()
+    return out
+
+  def test_eml_sorted_oldest_first(self):
+    out = self.scan({
+        "new.eml": EML.format(d="Wed, 05 Mar 2025 09:00:00 +0000", s="Addendum", b="This supersedes the load"),
+        "old.eml": EML.format(d="Mon, 03 Feb 2025 09:00:00 +0000", s="Kickoff", b="hi"),
+    })
+    self.assertLess(out.index("Kickoff"), out.index("Addendum"))
+    self.assertIn("2025-02-03 09:00", out)
+    self.assertIn("mentions: supersedes", out)
+    self.assertIn("NEWER email overrides", out)
+
+  def test_xlsx_sheets_and_revision_flags(self):
+    wb = '<workbook xmlns="urn:x"><sheets><sheet name="Loads_Rev2"/><sheet name="BOM"/></sheets></workbook>'
+    out = self.scan({
+        "m.xlsx": zipped(**{"xl/workbook.xml": wb}), "plan_R1.pdf": b"%PDF",
+        "plan_R2_superseded.pdf": b"%PDF", ".hid/x.pdf": b"%PDF", "bad.xlsx": b"nope",
+    })
+    self.assertIn("m.xlsx: Loads_Rev2, BOM", out)
+    self.assertIn("plan_R1.pdf -> r1", out)
+    self.assertIn("superseded", out)
+    self.assertIn("m.xlsx [sheet Loads_Rev2] -> rev2", out)
+    self.assertIn(".pdf x2", out)
+    self.assertNotIn("hid", out)
+    self.assertNotIn("bad.xlsx:", out.split("Workbook sheets:")[1])
+
+  def test_output_is_bounded(self):
+    files = {f"doc_v{i}_{'x' * 40}.pdf": b"%PDF" for i in range(400)}
+    out = self.scan(files)
+    self.assertLess(len(out.encode()), 6 * 1024)
+    out = self.scan(files, limit=800)
+    self.assertLessEqual(len(out), 900)
+    self.assertIn("truncated", out)
+
+  def test_clean_bounds_and_rejects_garbage(self):
+    self.assertEqual(prescan.clean("Traceback boom"), "")
+    self.assertEqual(prescan.clean(None), "")
+    big = "PROJECT INVENTORY\n" + "line\n" * 5000
+    self.assertLess(len(prescan.clean(big)), 6 * 1024)
+
+  def test_authority_map_fallbacks(self):
+    class S:
+      workdir = "/app"
+      def __init__(self, fail=False, out="PROJECT INVENTORY ok"):
+        self.fail, self.out, self.calls = fail, out, 0
+      async def write_file(self, *a):
+        self.calls += 1
+        if self.fail:
+          raise RuntimeError("boom")
+      async def exec(self, *a, **k):
+        return {"output": self.out}
+    run = lambda s, t: asyncio.run(prescan.authority_map(s, t))
+    self.assertEqual(run(S(), 900), "PROJECT INVENTORY ok")
+    short = S()
+    self.assertEqual((run(short, 899), run(short, None), short.calls), ("", "", 0))
+    self.assertEqual(run(S(fail=True), 3600), "")
+    self.assertEqual(run(S(out="junk"), 3600), "")
+
+
+class PromptsV4Test(unittest.TestCase):
+
+  def test_map_injected_only_on_full_tasks(self):
+    amap = "PROJECT INVENTORY MAP"
+    self.assertEqual(prompts.build_instruction("do", 600, amap), "do")
+    full = prompts.build_instruction("do", 900, amap)
+    self.assertIn(amap, full)
+    self.assertLess(full.index(amap), full.index("---"))
+    self.assertNotIn("PROJECT INVENTORY", prompts.build_instruction("do", 900))
+
+  def test_verifier_and_repair_wording(self):
+    v = prompts.verifier_instruction("T", "S", "MAPTEXT")
+    for word in ("MAPTEXT", "/tmp/spec_suite.py", "/tmp/verify_audit.py", "MISSING", "VERDICT: PASS"):
+      self.assertIn(word, v)
+    r = prompts.repair_from_review_instruction("T", "REPORT", "MAPTEXT")
+    for word in ("MAPTEXT", "REPORT", "/tmp/spec_suite.py", "FULL suite", "optimization"):
+      self.assertIn(word, r)
+    self.assertNotIn("MAPTEXT", prompts.verifier_instruction("T", "S"))
+
+  def test_no_task_specific_references(self):
+    text = prompts.ENGINEERING_NOTES + prescan.SCAN_SCRIPT
+    for word in ("artifacts/", "dev grader"):
+      self.assertNotIn(word, text)
+
+
+class LoggingWiringTest(VerifierTest):
+  test_parse_verdict = test_skips = test_pass_does_not_repair = None
+  test_fail_triggers_one_repair_and_gate = test_fail_without_time_does_not_repair = None
+
+  def setUp(self):
+    super().setUp()
+    self.old_scan = prescan.authority_map
+
+  def tearDown(self):
+    prescan.authority_map = self.old_scan
+    super().tearDown()
+
+  def test_map_reaches_worker_verifier_and_repair(self):
+    async def fake(session, timeout):
+      return "PROJECT INVENTORY MAP-XYZ" if timeout >= 900 else ""
+    prescan.authority_map = fake
+    session = FakeSession()
+    self.run_flow(session, ["worker", "VERDICT: FAIL\n1. bad", "fixed"])
+    self.assertEqual(len(self.runs), 3)
+    for text in self.runs:
+      self.assertIn("MAP-XYZ", text)
+    self.assertTrue(any(l.startswith("prescan:") for l in session.logs))
+
+  def test_short_task_skips_prescan(self):
+    called = []
+    async def fake(session, timeout):
+      called.append(timeout)
+      return ""
+    prescan.authority_map = fake
+    session = FakeSession(timeout=600)
+    self.run_flow(session, ["w"])
+    self.assertEqual(self.runs, ["task"])
+    self.assertFalse(any(l.startswith(("verifier", "prescan")) for l in session.logs))
+
+  def test_verifier_report_logged_and_truncated(self):
+    session = FakeSession()
+    self.run_flow(session, ["w", "x" * 10000 + "\nVERDICT: PASS"])
+    line = [l for l in session.logs if l.startswith("verifier report:")][0]
+    self.assertLess(len(line), serve.REPORT_LOG_CHARS + 100)
+    self.assertIn("truncated", line)
+    self.assertIn("verifier verdict: PASS", session.logs)
+
+  def test_clip(self):
+    self.assertEqual(serve.clip("a\n b", 10), "a b")
+    self.assertTrue(serve.clip("y" * 50, 10).endswith("[truncated, 50 chars]"))
+
+  def test_gate_logs_checked_summary(self):
+    class S:
+      workdir = "/app"
+      def __init__(self):
+        self.logs = []
+      async def write_file(self, *a):
+        pass
+      async def exec(self, *a):
+        return {"output": '{"checked": 7, "defects": []}'}
+      async def log(self, t):
+        self.logs.append(t)
+    s = S()
+    self.assertEqual(asyncio.run(self.old[3](s, 5)), [])
+    self.assertIn("checks.py: checked 7 files, 0 defects", s.logs)
+    self.assertEqual(checks.gate_summary("garbage", 2), "checked ? files, 2 defects")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,167 @@
+"""Zero-model-cost project pre-scan: inventory + chronological authority map.
+
+On a full engineering task a small stdlib-only script runs inside the task
+container before the worker starts. It lists the input files by type, sorts
+`.eml` emails oldest -> newest, lists `.xlsx` sheet names and flags revision
+markers in file names and headers. The bounded text it prints is added to the
+worker and verifier instructions. Nothing here may raise or block startup.
+"""
+
+from __future__ import annotations
+
+import shlex
+
+from typing import Any
+
+SCAN_PATH = "/tmp/_prescan.py"
+MAX_CHARS = 5500  # the printed map is always under 6 KB
+
+SCAN_SCRIPT = r'''
+import datetime, email.parser, email.policy, email.utils, os, re, sys, zipfile
+import xml.etree.ElementTree as ET
+
+root, LIMIT = sys.argv[1], int(sys.argv[2])
+SKIP = {"node_modules", "__pycache__", "site-packages"}
+MAX_FILES, MAX_PER_TYPE, MAX_EML = 600, 25, 40
+REV = re.compile(
+    r"(?<![A-Za-z0-9])(rev(?:ision)?[ _.-]?[A-Za-z0-9]{1,3}|r[0-9]{1,2}|v[0-9]{1,2}(?:\.[0-9]+)?"
+    r"|addend(?:um|a)|superseded|supersedes|obsolete|final|draft|as[ _-]?built|"
+    r"(?:19|20)[0-9]{2}[-_.]?[01][0-9][-_.]?[0-3][0-9])(?![A-Za-z0-9])", re.I)
+BODY_HINT = re.compile(r"(supersed\w*|addend\w*|revis\w*|replac\w*|obsolete|disregard|instead of)", re.I)
+
+
+def walk():
+  n = 0
+  for d, dirs, files in os.walk(root):
+    dirs[:] = sorted(x for x in dirs if not x.startswith(".") and x not in SKIP
+                     and os.path.join(d, x) != "/tmp")
+    for f in sorted(files):
+      if f.startswith("."):
+        continue
+      n += 1
+      if n > MAX_FILES:
+        return
+      yield os.path.join(d, f)
+
+
+def rel(p):
+  r = os.path.relpath(p, root)
+  return p if r.startswith("..") else r
+
+
+def eml_info(p):
+  try:
+    with open(p, "rb") as fh:
+      msg = email.parser.BytesParser(policy=email.policy.default).parse(fh, headersonly=False)
+    raw = str(msg.get("Date") or "")
+    try:
+      when = email.utils.parsedate_to_datetime(raw)
+      if when and when.tzinfo:
+        when = when.astimezone(datetime.timezone.utc)
+      key = when.replace(tzinfo=None).isoformat(" ", "minutes") if when else ""
+    except Exception:
+      key = ""
+    body = ""
+    try:
+      part = msg.get_body(preferencelist=("plain", "html"))
+      body = part.get_content() if part else ""
+    except Exception:
+      pass
+    hint = BODY_HINT.search(str(body)[:20000])
+    return (key or raw[:30] or "undated", str(msg.get("From") or "")[:40],
+            str(msg.get("Subject") or "")[:70], hint.group(1).lower() if hint else "")
+  except Exception:
+    return ("unreadable", "", "", "")
+
+
+def xlsx_sheets(p):
+  try:
+    with zipfile.ZipFile(p) as z:
+      tree = ET.fromstring(z.read("xl/workbook.xml"))
+    return [e.get("name", "?") for e in tree.iter() if e.tag.endswith("}sheet") or e.tag == "sheet"]
+  except Exception:
+    return None
+
+
+groups, emls, flags, sheets = {}, [], [], []
+for p in walk():
+  ext = os.path.splitext(p)[1].lower() or "(none)"
+  groups.setdefault(ext, []).append(p)
+  base = os.path.basename(p)
+  marks = sorted({m.group(1).lower() for m in REV.finditer(os.path.splitext(base)[0])})
+  if marks and ext != ".eml":
+    flags.append((rel(p), marks))
+  if ext == ".eml" and len(emls) < MAX_EML:
+    emls.append((eml_info(p), rel(p)))
+  if ext in (".xlsx", ".xlsm") and len(sheets) < 15:
+    names = xlsx_sheets(p)
+    if names is not None:
+      sheets.append((rel(p), names))
+      for s in names:
+        m = sorted({x.group(1).lower() for x in REV.finditer(s)})
+        if m:
+          flags.append((rel(p) + " [sheet " + s[:30] + "]", m))
+
+out = ["PROJECT INVENTORY & CHRONOLOGICAL AUTHORITY MAP (automatic pre-scan)"]
+total = sum(len(v) for v in groups.values())
+out.append("Files by type (%d): " % total + ", ".join(
+    "%s x%d" % (k, len(v)) for k, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))))
+for ext, paths in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+  shown = [rel(x) for x in paths[:MAX_PER_TYPE]]
+  more = len(paths) - len(shown)
+  out.append("  %s: %s%s" % (ext, "; ".join(shown), " (+%d more)" % more if more > 0 else ""))
+if emls:
+  out.append("Emails, oldest -> newest (NEWER email overrides/amends OLDER; last = most authoritative):")
+  for i, ((when, frm, subj, hint), path) in enumerate(sorted(emls, key=lambda e: (e[0][0], e[1])), 1):
+    out.append("  %d. %s | %s | %s | %s%s" % (
+        i, when, frm, subj, path, " | mentions: " + hint if hint else ""))
+if sheets:
+  out.append("Workbook sheets:")
+  for path, names in sheets:
+    out.append("  %s: %s" % (path, ", ".join(n[:30] for n in names[:20])))
+if flags:
+  out.append("Revision/status markers (check which is latest; ignore superseded/draft duplicates):")
+  for path, marks in flags[:30]:
+    out.append("  %s -> %s" % (path, ", ".join(marks[:6])))
+text = "\n".join(out)
+if len(text) > LIMIT:
+  text = text[:LIMIT].rsplit("\n", 1)[0] + "\n  ... (truncated)"
+print(text)
+'''
+
+
+def clean(text: Any) -> str:
+  """Returns a scan result trimmed to `MAX_CHARS` (never raises)."""
+  try:
+    text = str(text or "").strip()
+    if not text.startswith("PROJECT INVENTORY"):
+      return ""
+    if len(text) > MAX_CHARS:
+      text = text[:MAX_CHARS].rsplit("\n", 1)[0] + "\n  ... (truncated)"
+    return text
+  except Exception:  # pylint: disable=broad-exception-caught
+    return ""
+
+
+async def authority_map(session: Any, timeout_sec: float | None) -> str:
+  """Runs the pre-scan in the task container for a full task.
+
+  Args:
+    session: The task session (needs `workdir`, `write_file` and `exec`).
+    timeout_sec: The task's time limit; short tasks (< 900 s) are skipped.
+
+  Returns:
+    The inventory text, or "" for a short task or on any error.
+  """
+  try:
+    from prompts import FULL_TASK_SEC  # pylint: disable=import-outside-toplevel
+
+    if not isinstance(timeout_sec, (int, float)) or timeout_sec < FULL_TASK_SEC:
+      return ""
+    await session.write_file(SCAN_PATH, SCAN_SCRIPT)
+    result = await session.exec(
+        f"python3 {SCAN_PATH} {shlex.quote(session.workdir)} {MAX_CHARS}", 60
+    )
+    return clean(result.get("output", ""))
+  except Exception:  # pylint: disable=broad-exception-caught
+    return ""

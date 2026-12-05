@@ -131,6 +131,19 @@ def parse_gate_output(output: str) -> list[str]:
   return []
 
 
+def gate_summary(output: str, defects: int) -> str:
+  """Returns `checked N files, M defects` from the gate script's output."""
+  checked = "?"
+  for line in reversed((output or "").strip().splitlines()):
+    if line.startswith("{"):
+      try:
+        checked = str(int(json.loads(line).get("checked")))
+      except (ValueError, TypeError, AttributeError):
+        pass
+      break
+  return f"checked {checked} files, {defects} defects"
+
+
 async def deterministic_gate(session, elapsed_sec: float) -> list[str]:
   """Checks the deliverables in the task container without calling the model.
 
@@ -149,7 +162,10 @@ async def deterministic_gate(session, elapsed_sec: float) -> list[str]:
         f" {max(elapsed_sec, 0):.0f}",
         120,
     )
-    return parse_gate_output(result.get("output", ""))
+    output = result.get("output", "")
+    defects = parse_gate_output(output)
+    await session.log(f"checks.py: {gate_summary(output, len(defects))}")
+    return defects
   except Exception:  # pylint: disable=broad-exception-caught
     return []
 

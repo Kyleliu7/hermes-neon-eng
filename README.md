@@ -18,8 +18,13 @@ handled by `taskbridge.py`.
 - **Startup retry:** if `hermes chat` exits non-zero before emitting any event
   (Hermes v0.22.2's intermittent `_DeadlockError`), it is run once more after a
   short pause.
-- **Playbook:** full tasks (>= 900 s) get an inventory / constraint-matrix /
-  code-first / self-audit prompt; short `kit check` stages are untouched.
+- **Pre-scan (`prescan.py`):** on full tasks (>= 900 s) a stdlib-only script run in the
+  container lists input files by type, sorts `.eml` oldest -> newest, lists `.xlsx` sheet
+  names and flags revision markers; the bounded (< 6 KB) *Chronological Authority Map* is
+  added to the worker, verifier and repair instructions. Any error yields an empty map.
+- **Playbook:** full tasks get a 4-phase prompt: authority + executable `/tmp/spec_suite.py`,
+  feasible first (0 FAIL), parametric optimization against the suite, assemble + audit.
+  Short `kit check` stages (< 900 s) skip the pre-scan, playbook, gate and verifier.
 - **Deliverable gate:** on full tasks with > 180 s left, a zero-model-call script
   checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
   pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair
@@ -28,7 +33,10 @@ handled by `taskbridge.py`.
   not `0`), a fresh-context Hermes peer reviewer re-reads the inputs, inspects the saved
   deliverables, runs an independent `/tmp/verify_audit.py` and ends with `VERDICT: PASS|FAIL`
   (time cap min(35% of remaining, 1800 s)). On `FAIL` with > 420 s left, one repair turn runs,
-  then the gate re-runs. Unparseable output counts as PASS; cancel aborts both.
+  then the gate re-runs. Unparseable output counts as PASS; cancel aborts both. The verifier also reviews
+  `/tmp/spec_suite.py` for missing constraints; the repair turn must extend it and re-run it in full.
+- **Logging:** `serve.log` gets the pre-scan size, the verifier verdict and a truncated report,
+  and `checks.py: checked N files, M defects` after each deliverable gate.
 
 ## Files
 
@@ -36,6 +44,7 @@ handled by `taskbridge.py`.
 |---|---|
 | `submission.yaml` | Name, model, how Hermes is installed, how the server starts |
 | `serve.py` | Builds Hermes's config, runs it, returns the answer |
+| `prescan.py` | Pre-scan script + `authority_map()` run before the worker |
 | `prompts.py` | **Seam:** `build_instruction()`, `verifier_instruction()`, `repair_from_review_instruction()`; `ENGINEERING_NOTES` playbook, added only when the time limit is >= 900 s |
 | `checks.py` | **Seam:** `final_answer()`, `parse_verdict()` plus `deterministic_gate()`, a stdlib-only deliverable check run in the task container |
 | `taskbridge.py` | Serve protocol, relay, MCP passthrough (unchanged from the sample) |
