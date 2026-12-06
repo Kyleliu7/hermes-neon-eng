@@ -9,16 +9,32 @@ Keep the notes short, because they are read on every full task.
 # Tasks with at least this many seconds are full engineering tasks.
 FULL_TASK_SEC = 900
 
-OPTIMIZATION = """After G = 1 feasibility (all hard assertions passing), write and run a fresh
+OPTIMIZATION_GUARDS = """Keep a 1–2% safety margin inside tight hard inequality caps whenever feasible.
+Flag any sign change in a recomputed margin immediately. For discrete catalogs,
+equipment lineups, sizing tables or other combinatorial choices, exhaustively
+enumerate the full feasible combination space whenever tractable (<= 10^6 states),
+or solve globally via MILP, branch-and-bound or dynamic programming."""
+
+OPTIMIZATION = f"""After G = 1 feasibility (all hard assertions passing), write and run a fresh
 `/tmp/optimize.py` in Python. Break down total cost or the primary objective by
 component or line item and print the top 5 cost/objective drivers (or all if
-fewer exist). Run a parametric/discrete sweep over those drivers against
-`/tmp/spec_suite.py` to improve O'. Tighten over-conservative margins where
-appropriate, such as moving utilization closer to allowable limits. Keep 100%
-of hard assertions passing. Continue until any stated cost/objective bound is
-met or no further feasible improvement exists within the supported search
-space. Track the objective bound separately during the search if the initial
-feasible design misses it. Verify the final bound and report any shortfall."""
+fewer exist). Use a parametric/discrete sweep against `/tmp/spec_suite.py` to
+explore those drivers and improve O'.
+{OPTIMIZATION_GUARDS}
+Keep 100% of hard assertions passing. For searches without a tractable global
+solve, continue until any stated cost/objective bound is met or no further feasible improvement
+exists within the supported search space. Track the objective bound separately
+if the initial feasible design misses it. Verify the final bound and report any shortfall."""
+
+ARTIFACT_ROUND_TRIP = """For any spatial, 3D, CAD, BIM, IFC, DXF or script-generated artifact, first
+round-trip a one-object fixture at known nonzero (X, Y, Z) with known dimensions.
+Reopen the saved fixture with an independent geometry reader (e.g.
+ifcopenshell.geom.create_shape or ezdxf). Assert tessellation succeeds and
+world-space coordinates and extents match intended values in target units within 1%.
+For every run of `/tmp/spec_suite.py`, `/tmp/judge_audit.py` or the independent
+review audit, re-execute any generator in a clean temp directory and reopen the
+final artifact on disk. Use file readback exclusively and resolve any numeric
+mismatch even if it appears to stem from an API convention."""
 
 FORENSIC_AUDIT = """Cross-check EVERY parameter and column in raw source tables (.xlsx, .csv, lab
 or field logs, drawings) against narrative summaries and calculation inputs —
@@ -81,8 +97,10 @@ any stated cost/objective bound. Print one PASS/FAIL line per check and a final
 
 Phase 2 - Feasible first. Solve in Python (numpy, scipy, pandas; explicit
 units, no mental arithmetic). Include the model and sizing checks below in the
-suite. Save a deliverable, then run `/tmp/spec_suite.py`
-until ALL hard constraints pass in ALL scenarios (0 FAIL).
+suite.
+{ARTIFACT_ROUND_TRIP}
+Save a deliverable, then run `/tmp/spec_suite.py` until ALL hard constraints
+pass in ALL scenarios (0 FAIL).
 
 Phase 3 - Pareto parametric optimization (O').
 {OPTIMIZATION}
@@ -150,6 +168,7 @@ summary and do not modify any deliverable.
    scenarios or load cases.
 {FORENSIC_AUDIT}
 2. Open the actual saved deliverables in /output and the working directory.
+{ARTIFACT_ROUND_TRIP}
 3. Read the worker's `/tmp/spec_suite.py` (if it exists) and look for MISSING
    constraints or scenarios, wrong formulas or units, loose margins and
    over-cost or over-conservative designs.
@@ -157,6 +176,8 @@ summary and do not modify any deliverable.
    folder). Recompute the key numbers independently and test EVERY hard safety,
    code and feasibility constraint across EVERY applicable scenario or load
    case, plus any stated cost or objective bound.
+Check compliance with the following rules in scratch and report any gaps.
+{OPTIMIZATION_GUARDS}
 {GEOMETRY_AND_AUDIT}
 5. Report any HOLD / conditional hold and use `VERDICT: FAIL` while it remains.
    End with a verdict line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
@@ -187,9 +208,11 @@ Fix every FAIL item:
 1. Add EVERY newly caught constraint, scenario or corrected formula to
    `/tmp/spec_suite.py`, and re-run the FULL suite after every edit so fixing
    one item cannot silently break another (0 FAIL required).
+{ARTIFACT_ROUND_TRIP}
 2. If utilization margins are loose or the design is over budget or
    over-conservative, run a parametric cost/objective optimization pass
    against the suite, keeping 100% hard-constraint compliance.
+{OPTIMIZATION_GUARDS}
 3. Update all deliverables cleanly at their required paths, make memo/BOM
    numbers match the code, confirm each file opens correctly, and finish with
    a short summary of the verified margins.
@@ -263,6 +286,7 @@ write the final deliverables there. Do not trust either summary.
    one unified `/tmp/judge_audit.py` (never in a deliverable folder) that
    independently resolves every disagreement from the inputs and tests EVERY
    hard safety, code and feasibility constraint in EVERY scenario or load case.
+{ARTIFACT_ROUND_TRIP}
 {GEOMETRY_AND_AUDIT}
 4. Select the superior compliant candidate, or synthesize the best verified
    parts of both (e.g. stricter physics from one, tighter cost from the other).

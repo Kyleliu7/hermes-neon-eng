@@ -139,19 +139,107 @@ def zipped(**files):
   return buf.getvalue()
 
 
+def ifc(*products):
+  return b"\n".join([b"ISO-10303-21;", *(p.encode() for p in products), b"END-ISO-10303-21;"])
+
+
+IFC_STUB = '''
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class Representation:
+    def __init__(self, identifier, status, offset):
+        self.RepresentationIdentifier = identifier
+        self.status = status
+        self.offset = float(offset)
+
+    def is_a(self, name):
+        return name == "IfcShapeRepresentation"
+
+
+class Product:
+    def __init__(self, number, row):
+        self.number = number
+        reps = [Representation(*item.split(":")) for item in row.split("|")] if row else []
+        self.Representation = SimpleNamespace(Representations=reps) if reps else None
+
+    def is_a(self):
+        return "IfcProduct"
+
+    def id(self):
+        return self.number
+
+
+class Model:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def by_type(self, name):
+        assert name == "IfcProduct"
+        return [Product(i, row) for i, row in enumerate(self.rows, 1)]
+
+
+def open(path):
+    rows = Path(path).read_text().splitlines()[1:-1]
+    if rows == ["invalid"]:
+        raise ValueError("invalid IFC data")
+    return Model(rows)
+'''
+
+IFC_GEOM_STUB = '''
+import time
+from types import SimpleNamespace
+
+
+class settings(dict):
+    def set(self, key, value):
+        self[key] = value
+
+
+def create_shape(settings, product, body):
+    assert settings == {"use-world-coords": True, "convert-back-units": False}
+    assert body in product.Representation.Representations
+    assert body.RepresentationIdentifier.lower() == "body"
+    if body.status == "broken":
+        raise RuntimeError("tessellation failed")
+    if body.status == "slow":
+        time.sleep(30)
+        raise RuntimeError("tessellation failed after timeout")
+    x = body.offset
+    verts = [x, 0, 0, x + 1, 0, 0, x, 1, 0, x, 0, 1]
+    if body.status == "tiny":
+        verts = [v * 0.001 for v in verts]
+    if body.status == "empty":
+        verts = []
+    if body.status in ("nan", "inf"):
+        verts[0] = float(body.status)
+    return SimpleNamespace(geometry=SimpleNamespace(verts=verts))
+'''
+
+
 class GateTest(unittest.TestCase):
 
-  def run_gate(self, files):
+  def run_gate(self, files, *, geometry=False, script_text=checks.GATE_SCRIPT):
     with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      workdir = root / "work"
+      workdir.mkdir()
       for name, data in files.items():
-        pathlib.Path(d, name).write_bytes(data)
-      script = pathlib.Path(d, "..", "gate_test.py").resolve()
-      script.write_text(checks.GATE_SCRIPT)
-      try:
-        out = subprocess.run([sys.executable, str(script), d, "3600"],
-                             capture_output=True, text=True, check=True).stdout
-      finally:
-        script.unlink()
+        (workdir / name).write_bytes(data)
+      stub = root / "modules" / "ifcopenshell"
+      stub.mkdir(parents=True)
+      (stub / "__init__.py").write_text(
+          IFC_STUB if geometry else "raise ModuleNotFoundError('ifcopenshell')\n",
+          encoding="utf-8",
+      )
+      if geometry:
+        (stub / "geom.py").write_text(IFC_GEOM_STUB, encoding="utf-8")
+      script = root / "gate_test.py"
+      script.write_text(script_text, encoding="utf-8")
+      out = subprocess.run([sys.executable, str(script), str(workdir), "3600"],
+                           env={**os.environ, "PYTHONPATH": str(stub.parent)},
+                           capture_output=True, text=True, check=True, timeout=60).stdout
     return checks.parse_gate_output(out)
 
   def test_valid_files_pass(self):
@@ -173,6 +261,49 @@ class GateTest(unittest.TestCase):
                    "b.docx", "c.pdf", "solution.py: Python syntax", "model.ifc: lacks",
                    "bad.zip: is not a valid zip", "inner.zip: inside x.py"):
       self.assertIn(expect, defects)
+
+  def test_ifc_body_tessellation_defects(self):
+    defects = self.run_gate({
+        "model.ifc": ifc("", "Axis:broken:0", "Body:valid:0",
+                         "Axis:valid:0|Body:broken:0", "Body:empty:0",
+                         "Body:nan:0", "Body:inf:0"),
+        "invalid.ifc": ifc("invalid"),
+    }, geometry=True)
+    self.assertEqual(len(defects), 5)
+    for number in (4, 5, 6, 7):
+      self.assertIn(f"model.ifc: IfcProduct #{number}: no tessellatable Body", "\n".join(defects))
+    self.assertIn("invalid.ifc: IFC could not be parsed", "\n".join(defects))
+
+  def test_ifc_unit_collapse_uses_world_space_centroids(self):
+    defects = self.run_gate({
+        "collapsed.ifc": ifc(*(f"Body:valid:{i / 1000}" for i in range(5))),
+        "spread.ifc": ifc(*(f"Body:valid:{i}" for i in range(5))),
+        "tiny.ifc": ifc(*(["Body:tiny:0"] * 5)),
+        "few.ifc": ifc(*(["Body:valid:0"] * 4)),
+    }, geometry=True)
+    self.assertEqual(len(defects), 1)
+    self.assertIn("collapsed.ifc: unit-scale or placement collapse suspected", defects[0])
+    self.assertIn("centroid span of 0.004 m", defects[0])
+
+  def test_ifc_product_cap_counts_only_body_products(self):
+    defects = self.run_gate({
+        "model.ifc": ifc(*(["Axis:broken:0"] * 400),
+                         *(f"Body:valid:{i}" for i in range(399)),
+                         "Body:broken:0", "Body:broken:0"),
+    }, geometry=True)
+    self.assertEqual(len(defects), 1)
+    self.assertIn("#800: no tessellatable Body", defects[0])
+
+  def test_ifc_timeout_preserves_fast_defects(self):
+    script = checks.GATE_SCRIPT.replace(
+        "IFC_MAX_PRODUCTS, IFC_FILE_SEC, IFC_TOTAL_SEC = 400, 20, 50",
+        "IFC_MAX_PRODUCTS, IFC_FILE_SEC, IFC_TOTAL_SEC = 400, 0.5, 50",
+    )
+    defects = self.run_gate({
+        "model.ifc": ifc("Body:slow:0"), "bad.py": b"def (:",
+    }, geometry=True, script_text=script)
+    self.assertEqual(len(defects), 1)
+    self.assertIn("bad.py: Python syntax error", defects[0])
 
   def test_gate_never_raises(self):
     class Broken:
@@ -454,6 +585,7 @@ class PromptsV4Test(unittest.TestCase):
         prompts.verifier_instruction("task", ""),
         prompts.tournament_judge_instruction("task", "", []),
         prescan.SCAN_SCRIPT,
+        checks.GATE_SCRIPT,
     ))
     for word in ("artifacts/", "dev grader"):
       self.assertNotIn(word, text)
@@ -760,6 +892,33 @@ class JudgePromptTest(unittest.TestCase):
                      "parametric/discrete sweep", "/tmp/spec_suite.py",
                      "100%", "cost/objective bound", "no further feasible improvement"):
         self.assertIn(phrase, prompt)
+
+  def test_artifact_round_trip_and_optimization_guards_reach_all_roles(self):
+    stages = {
+        "worker": prompts.build_instruction("task", prompts.FULL_TASK_SEC),
+        "verifier": prompts.verifier_instruction("task", ""),
+        "judge": prompts.tournament_judge_instruction("task", "", []),
+    }
+    for stage, prompt in stages.items():
+      with self.subTest(stage=stage):
+        text = " ".join(prompt.split())
+        for phrase in (
+            "spatial, 3D, CAD, BIM, IFC, DXF or script-generated artifact",
+            "one-object fixture at known nonzero (X, Y, Z) with known dimensions",
+            "Reopen the saved fixture with an independent geometry reader",
+            "ifcopenshell.geom.create_shape or ezdxf",
+            "Assert tessellation succeeds and world-space coordinates and extents",
+            "match intended values in target units within 1%",
+            "For every run of `/tmp/spec_suite.py`, `/tmp/judge_audit.py`",
+            "re-execute any generator in a clean temp directory",
+            "reopen the final artifact on disk. Use file readback exclusively",
+            "resolve any numeric mismatch even if it appears to stem from an API convention",
+            "1–2% safety margin inside tight hard inequality caps whenever feasible",
+            "Flag any sign change in a recomputed margin immediately",
+            "exhaustively enumerate the full feasible combination space whenever tractable (<= 10^6 states)",
+            "solve globally via MILP, branch-and-bound or dynamic programming",
+        ):
+          self.assertIn(phrase, text)
 
   def test_forensic_audit_and_hold(self):
     verifier = prompts.verifier_instruction("task", "worker summary")

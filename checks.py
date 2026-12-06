@@ -1,10 +1,11 @@
 """Deterministic checks: a final-answer seam and a zero-model-call file gate.
 
 `final_answer` runs once per task on Hermes's answer; a check must never raise.
-`deterministic_gate` runs `GATE_SCRIPT` (Python standard library only) inside the
+`deterministic_gate` runs `GATE_SCRIPT` inside the
 task container through the session and returns defects in the deliverables:
 empty or corrupt files, Excel formula errors, NaN/Inf cells, bad Python, PDF,
-DOCX, ZIP or IFC files. It never raises, so a broken gate cannot lose an answer.
+DOCX, ZIP or IFC files. IFC geometry checking uses IfcOpenShell when available.
+It never raises, so a broken gate cannot lose an answer.
 """
 
 import json
@@ -20,13 +21,16 @@ GATE_PATH = "/tmp/_deliverable_gate.py"
 
 GATE_SCRIPT = r'''
 import io, json, os, re, sys, time, zipfile
+import importlib.util
+import math
+import statistics
+import subprocess
 
-workdir, elapsed = sys.argv[1], float(sys.argv[2])
-since = time.time() - elapsed - 5
 SKIP = {"node_modules", "__pycache__", "site-packages"}
 NAMED = {"submission.zip", "model.ifc", "solution.py"}
 KNOWN = {".zip", ".xlsx", ".xlsm", ".docx", ".pdf", ".py", ".ifc"}
 MAX_FILES, MAX_BYTES = 300, 100 * 1024 * 1024
+IFC_MAX_PRODUCTS, IFC_FILE_SEC, IFC_TOTAL_SEC = 400, 20, 50
 XL_ERR = re.compile(r"<(?:v|t)[^>]*>\s*(#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!))\s*</(?:v|t)>")
 XL_NAN = re.compile(r"<(?:v|t)[^>]*>\s*([-+]?(?:nan|inf|infinity))\s*</(?:v|t)>", re.I)
 
@@ -95,6 +99,91 @@ def check(name, data, depth=0):
   return bad
 
 
+def bounds(points):
+  axes = tuple(zip(*points))
+  return tuple(map(min, axes)), tuple(map(max, axes))
+
+
+def check_ifc_geometry(path):
+  try:
+    import ifcopenshell
+    import ifcopenshell.geom as geom
+
+    settings = geom.settings()
+    settings.set("use-world-coords", True)
+    settings.set("convert-back-units", False)
+  except Exception:
+    return []
+
+  try:
+    model = ifcopenshell.open(path)
+    products = model.by_type("IfcProduct")
+  except Exception as e:
+    return [f"IFC could not be parsed ({e})"]
+
+  bad, sizes, centroids = [], [], []
+  checked = 0
+  for product in products:
+    reps = getattr(product.Representation, "Representations", ()) or ()
+    bodies = [rep for rep in reps if rep.is_a("IfcShapeRepresentation")
+              and (rep.RepresentationIdentifier or "").strip().lower() == "body"]
+    if not bodies:
+      continue
+    checked += 1
+    corners = []
+    for body in bodies:
+      try:
+        # Select Body explicitly so another representation cannot mask its failure.
+        shape = geom.create_shape(settings, product, body)
+        verts = shape.geometry.verts
+        if not verts or len(verts) % 3 or not all(map(math.isfinite, verts)):
+          raise ValueError("empty, malformed or non-finite vertices")
+        axes = (verts[axis::3] for axis in range(3))
+        limits = [(min(axis), max(axis)) for axis in axes]
+        corners.extend(zip(*limits))
+      except Exception as e:
+        bad.append(f"{product.is_a()} #{product.id()}: no tessellatable Body ({e})")
+        break
+    else:
+      low, high = bounds(corners)
+      sizes.append(math.dist(low, high))
+      centroids.append(tuple(a / 2 + b / 2 for a, b in zip(low, high)))
+    if checked >= IFC_MAX_PRODUCTS:
+      break
+
+  if len(sizes) >= 5:
+    median_size = statistics.median(sizes)
+    span = math.dist(*bounds(centroids))
+    if median_size > 0.1 and span < 0.5 * median_size:
+      bad.append(f"unit-scale or placement collapse suspected: {len(sizes)} products "
+                 f"have a centroid span of {span:.3g} m and a median bounding-box "
+                 f"diagonal of {median_size:.3g} m")
+  return bad
+
+
+def run_ifc_geometry(path, timeout):
+  # Native tessellation can hang or crash. Isolate it from the fast checks.
+  try:
+    result = subprocess.run(
+        [sys.executable, __file__, "--ifc-geometry", path], timeout=timeout,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    )
+    defects = json.loads(result.stdout.splitlines()[-1])
+    return defects if isinstance(defects, list) else []
+  except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+    return []
+
+
+if sys.argv[1] == "--ifc-geometry":
+  try:
+    defects = check_ifc_geometry(sys.argv[2])
+  except Exception:
+    defects = []
+  print(json.dumps(defects))
+  sys.exit(0)
+
+workdir, elapsed = sys.argv[1], float(sys.argv[2])
+since = time.time() - elapsed - 5
 paths, seen = [], set()
 roots = [("/output", False)] + ([(workdir, True)] if workdir not in ("", "/") else [])
 for root, recent in roots:
@@ -104,7 +193,7 @@ for root, recent in roots:
       if real not in seen and len(paths) < MAX_FILES:
         seen.add(real)
         paths.append(p)
-defects = []
+defects, ifc_paths = [], []
 for p in paths:
   try:
     size = os.path.getsize(p)
@@ -113,8 +202,17 @@ for p in paths:
     with open(p, "rb") as fh:
       msgs = check(p, fh.read())
     defects += [f"{p}: {m}" for m in msgs]
+    if not msgs and p.lower().endswith(".ifc"):
+      ifc_paths.append(p)
   except Exception as e:
     defects.append(f"{p}: unreadable ({e})")
+if ifc_paths and importlib.util.find_spec("ifcopenshell") is not None:
+  deadline = time.monotonic() + IFC_TOTAL_SEC
+  for p in ifc_paths:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      break
+    defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC))]
 print(json.dumps({"checked": len(paths), "defects": defects}))
 '''
 
