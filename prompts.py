@@ -249,7 +249,10 @@ source)."""
 
 
 def tournament_judge_instruction(
-    original_instruction: str, authority_map: str, candidates: list[dict]
+    original_instruction: str,
+    authority_map: str,
+    candidates: list[dict],
+    triage: str = "",
 ) -> str:
   """Returns the fresh-context Adversarial Tournament Judge & Synthesizer request.
 
@@ -258,6 +261,7 @@ def tournament_judge_instruction(
     authority_map: Pre-scan inventory text, or "".
     candidates: One dict per candidate with `index`, `dir`, `summary` and `gate`
       (a list of format-gate defects, empty when clean).
+    triage: Verifier findings on candidate 1, or "".
   """
   blocks = []
   for c in candidates:
@@ -271,6 +275,14 @@ def tournament_judge_instruction(
         f"Summary (unverified): {c.get('summary') or '(none)'}"
     )
   listing = "\n\n".join(blocks) or "(no candidates)"
+  if triage:
+    listing += (
+        "\n\n=== VERIFIER TRIAGE OF CANDIDATE 1 ===\n"
+        "An independent reviewer flagged these gaps. Explicitly check EVERY one"
+        " against the inputs, in both candidates and in the final deliverables,"
+        " and state how each was resolved or why it is unfounded.\n"
+        f"{triage}"
+    )
   return with_authority_map(f"""You are an Adversarial Tournament Judge & Synthesizer with a fresh context. Two
 engineers solved the task below independently; each candidate's deliverables
 were moved out of the workspace into /tmp/cand_1/ and /tmp/cand_2/. The real

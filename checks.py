@@ -290,17 +290,57 @@ def final_answer(answer: str, fallback: str = "") -> tuple[str, list[str]]:
   return text or "(no final answer was produced)", warnings
 
 
+# Structural signatures of a raw API/CLI failure. A bare number or word such as
+# "503" or "overloaded" is ordinary engineering text, so each must be anchored.
+_ERROR_MESSAGE = re.compile(
+    r"\A\W{0,3}(?:"
+    r"hermes exited with code"
+    r"|[\w./-]+ rate-limited every one of \d+ attempts"
+    r"|API (?:call|request) failed"
+    r"|(?:[\w.]*(?:RateLimit|API|Server|ServiceUnavailable|MidStreamFallback)"
+    r"\w*(?:Error|Exception))\b"
+    r"|Error(?: code)?\s*:\s*(?:429|5\d\d)\b"
+    r"|HTTP(?:/[\d.]+)?\s*(?:Error\s*)?:?\s*(?:429|5\d\d)\b"
+    r"|(?:429|5\d\d)\s+(?:Too Many Requests|Internal Server Error|Bad Gateway"
+    r"|Service (?:Temporarily )?Unavailable|Gateway Time-?out)"
+    r"|Too Many Requests\s*(?:$|[:.(])|RESOURCE_EXHAUSTED|Resource (?:has been )?exhausted"
+    r"|[\[{]\s*[{]?\s*\"error\"\s*:"
+    r")",
+    re.I,
+)
+_PROVIDER_DUMP = re.compile(r"Provider said:\s*HTTP\s*[45]\d\d\b")
+# transient rate-limit / overload markers, applied only to turns that failed
+_TRANSIENT = re.compile(
+    r"\b429\b|\b503\b|too many requests|resource[ _](?:has been )?exhausted"
+    r"|rate[- _]?limit|overloaded",
+    re.I,
+)
+
+
+def is_error_message(text: str) -> bool:
+  """Tells whether `text` is a raw API/CLI failure, not an engineering answer."""
+  text = (text or "").strip()
+  return bool(_ERROR_MESSAGE.match(text) or _PROVIDER_DUMP.search(text[:1000]))
+
+
+def is_transient_error(text: str) -> bool:
+  """Tells whether failure output names a rate limit or overload."""
+  return bool(_TRANSIENT.search(text or ""))
+
+
 _VERDICT = re.compile(r"VERDICT\s*:\s*\**\s*(PASS|FAIL)\b", re.I)
 
 
-def parse_verdict(text: str) -> tuple[str, str]:
+def parse_verdict(text: str, default: str = "PASS") -> tuple[str, str]:
   """Parses the last `VERDICT: PASS|FAIL` line of a peer review.
 
   Returns:
     `(verdict, details)` where details is the text after the verdict line.
-    Defaults to `("PASS", "")` unless an explicit FAIL is found.
+    Without any verdict line the verdict is `default`.
   """
   matches = list(_VERDICT.finditer(text or ""))
-  if matches and matches[-1].group(1).upper() == "FAIL":
+  if not matches:
+    return default, ""
+  if matches[-1].group(1).upper() == "FAIL":
     return "FAIL", text[matches[-1].end():].strip()
   return "PASS", ""

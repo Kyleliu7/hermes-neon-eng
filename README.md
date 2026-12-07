@@ -18,6 +18,10 @@ handled by `taskbridge.py`.
 - **Startup retry:** if `hermes chat` exits non-zero before emitting any event
   (Hermes v0.22.2's intermittent `_DeadlockError`), it is run once more after a
   short pause.
+- **Rate-limit backoff:** a turn that fails on a rate limit or overload (429, 503,
+  resource exhausted) is rerun after 30, 60 and 120 s (`RATE_LIMIT_BACKOFF_SEC="30,60,120"`,
+  at most 3 retries). Cancel ends the pause at once, and no retry starts without time for it.
+  Raw API/CLI error strings never replace a real summary as the final message.
 - **Pre-scan (`prescan.py`):** on full tasks (>= 900 s) a stdlib-only script run in the
   container lists input files by type, sorts `.eml` oldest -> newest with Date, From, To,
   optional Cc and Subject, lists `.xlsx` sheet names and flags revision markers.
@@ -57,7 +61,13 @@ handled by `taskbridge.py`.
   Any snapshot/archive failure, low time or empty candidate falls back to the v4 flow; a cancel
   after candidate 1 restores `/tmp/cand_1` if the workspace is empty. Set
   `TOURNAMENT_CANDIDATES=1` in the serve environment for a single candidate.
-  Progress is logged as `tournament: cand_1 done`, `tournament: cand_2 done` and `tournament: judge done`.
+  Progress is logged as `tournament: cand_1 done`, `tournament: cand_2 done` and `tournament: judge done`
+  (or `... failed (reason)`). A failed judge restores candidate 1, or candidate 2 when only
+  candidate 1 has format defects or no summary, and returns that candidate's summary.
+- **Adaptive tournament:** The submission sets `TOURNAMENT_ADAPTIVE=1`. When candidate 1 has no
+  format defects, a verifier triage (cap min(15% of remaining, 600 s)) reviews it; an explicit
+  `VERDICT: PASS` returns it without candidate 2 or the judge. Otherwise candidate 2 runs
+  independently and the judge receives the triage findings. `TOURNAMENT_ADAPTIVE=0` always runs both.
 
 ## Files
 

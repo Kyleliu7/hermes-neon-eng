@@ -23,6 +23,7 @@ passes through `checks.py` before it is returned.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import pathlib
@@ -47,6 +48,13 @@ STOP_BEFORE_SEC = 60
 # a startup crash is retried once, after a short pause
 STARTUP_ATTEMPTS = 2
 RETRY_BACKOFF_SEC = 1.5
+# a turn that failed on a rate limit or overload is run again after these pauses
+BACKOFF_ENV = "RATE_LIMIT_BACKOFF_SEC"
+BACKOFF_DEFAULT = (30.0, 60.0, 120.0)
+# a retried turn needs this much time after its pause; one that had nearly used
+# up its own cap still gets up to RETRY_CAP_FLOOR_SEC
+RETRY_MIN_SEC = 180
+RETRY_CAP_FLOOR_SEC = 300
 # deliverable check needs this much time left; a repair turn needs more
 GATE_MIN_SEC = 180
 FIX_MIN_SEC = 300
@@ -68,6 +76,12 @@ TOURNAMENT_MAX_SEC = 3600
 TOURNAMENT_NEXT_MIN_SEC = 1500
 JUDGE_MIN_SEC = 600
 JUDGE_RESERVE_SEC = 180
+# adaptive mode: a verifier PASS on candidate 1 skips candidate 2 and the judge
+ADAPTIVE_ENV = "TOURNAMENT_ADAPTIVE"
+TRIAGE_SHARE = 0.15
+TRIAGE_MAX_SEC = 600
+TRIAGE_FINDINGS_CHARS = 8000
+JUDGE_PARTIAL_DIR = "/tmp/judge_partial"
 NOTE_SEP = chr(10) * 2 + "---" + chr(10) * 2
 # Gemini is reached through the gateway's OpenAI Chat Completions endpoint
 # (MODEL_BASE_URL). hermes keeps each tool call's Gemini thought signature
@@ -250,15 +264,25 @@ class Events:
       self.tail = []
     elif kind == "text" and isinstance(event.get("text"), str):
       self.tail.append(event["text"])
-      self.session.final_message = (
-          "".join(self.tail).strip() or self.session.final_message
-      )
+      if self.streamed and not checks.is_error_message(self.streamed):
+        self.session.final_message = self.streamed
+
+  @property
+  def streamed(self) -> str:
+    """Returns the text streamed after the last tool call."""
+    return "".join(self.tail).strip()
+
+  @property
+  def raw_answer(self) -> str:
+    """Returns the text of the result event, errors included."""
+    text = self.result.get("text")
+    return text.strip() if isinstance(text, str) else ""
 
   @property
   def answer(self) -> str:
-    """Returns the final answer text from the result event."""
-    text = self.result.get("text")
-    return text.strip() if isinstance(text, str) else ""
+    """Returns the final answer, or "" when it is only an error string."""
+    text = self.raw_answer
+    return "" if checks.is_error_message(text) else text
 
 
 def hermes_env(
@@ -312,6 +336,71 @@ def startup_crash(done: taskbridge.Finished, events: Events) -> bool:
   return done.code > 0 and events.count == 0
 
 
+def turn_failed(done: taskbridge.Finished, events: Events) -> bool:
+  """Tells whether a turn ended in an error instead of an answer.
+
+  A turn stopped at the deadline is not counted: its streamed text still stands.
+  """
+  if checks.is_error_message(events.raw_answer or events.streamed):
+    return True
+  return not done.stopped and done.code != 0 and not events.raw_answer
+
+
+def turn_summary(done: taskbridge.Finished, events: Events) -> str:
+  """Returns this turn's own valid answer text, or ""."""
+  if turn_failed(done, events):
+    return ""
+  return events.answer or events.streamed
+
+
+def failure_reason(done: taskbridge.Finished, events: Events) -> str:
+  """Returns a short description of a failed turn for the log."""
+  text = events.raw_answer or events.streamed
+  return clip(text, 200) or f"exit code {done.code}, no final answer"
+
+
+def rate_limited(done: taskbridge.Finished, events: Events) -> bool:
+  """Tells whether a turn failed on a transient rate limit or overload."""
+  text = events.raw_answer or events.streamed
+  if done.stopped or (text and not turn_failed(done, events)):
+    return False
+  error = str(events.result.get("error") or "")
+  return checks.is_transient_error("\n".join((text, error, done.stderr)))
+
+
+def backoff_delays() -> list[float]:
+  """Returns the pauses before each rate-limit retry (at most three)."""
+  try:
+    delays = [
+        float(x)
+        for x in os.environ.get(BACKOFF_ENV, "").split(",")
+        if x.strip()
+    ]
+  except ValueError:
+    delays = []
+  delays = [d for d in delays if 0 <= d < float("inf")]
+  return delays[: len(BACKOFF_DEFAULT)] or list(BACKOFF_DEFAULT)
+
+
+async def backoff_wait(session: taskbridge.Session, seconds: float) -> bool:
+  """Pauses for `seconds`; returns False at once if the task is cancelled."""
+  try:
+    await asyncio.wait_for(session.cancelled.wait(), seconds)
+  except asyncio.TimeoutError:
+    return True
+  return False
+
+
+@contextlib.contextmanager
+def keep_final(session: taskbridge.Session):
+  """Keeps side turns (review, repair) from replacing the session's answer."""
+  before = session.final_message
+  try:
+    yield
+  finally:
+    session.final_message = before or session.final_message
+
+
 async def chat(
     session: taskbridge.Session,
     relay: taskbridge.Relay,
@@ -319,7 +408,11 @@ async def chat(
     query_text: str,
     cap_sec: float | None = None,
 ) -> tuple[taskbridge.Finished, Events]:
-  """Runs `hermes chat` on `query_text`; retries once after a startup crash."""
+  """Runs `hermes chat` on `query_text`.
+
+  Retries once after a startup crash, and with a growing pause after a rate-limit
+  or overload failure. A failed turn leaves `session.final_message` as it was.
+  """
   query = home / "task.md"
   query.write_text(query_text)
   argv = [
@@ -338,10 +431,14 @@ async def chat(
       "--source",
       "tool",
   ]
-  for attempt in range(STARTUP_ATTEMPTS):
+  delays, crashes = backoff_delays(), 0
+  before = session.final_message
+  cap = cap_sec
+  cap_end = None if cap_sec is None else time.monotonic() + cap_sec
+  while True:
     left = session.time_left()
-    if left is not None and cap_sec is not None:
-      left = min(left, cap_sec)
+    if left is not None and cap is not None:
+      left = min(left, cap)
     run_argv = argv + ([] if left is None else ["--run-budget", str(run_budget(left))])
     events = Events(session)
     done = await taskbridge.run_process(
@@ -354,14 +451,29 @@ async def chat(
         log_prefix="hermes: ",
     )
     await report_usage(session, events)
-    if (
-        attempt + 1 == STARTUP_ATTEMPTS
-        or session.cancelled.is_set()
-        or not startup_crash(done, events)
-    ):
+    if turn_failed(done, events):
+      session.final_message = before
+    if session.cancelled.is_set():
       break
-    await session.log(f"hermes exited {done.code} at startup; retrying")
-    await asyncio.sleep(RETRY_BACKOFF_SEC)
+    if rate_limited(done, events):
+      if not delays:
+        break
+      delay = delays.pop(0)
+      remaining = session.time_left()
+      if remaining is not None and remaining <= delay + RETRY_MIN_SEC:
+        await session.log("rate limited; too little time left to retry")
+        break
+      await session.log(f"rate limited; retrying in {delay:g} s")
+      if not await backoff_wait(session, delay):
+        break
+      if cap_end is not None:
+        cap = max(cap_end - time.monotonic(), min(cap_sec, RETRY_CAP_FLOOR_SEC))
+    elif startup_crash(done, events) and crashes + 1 < STARTUP_ATTEMPTS:
+      crashes += 1
+      await session.log(f"hermes exited {done.code} at startup; retrying")
+      await asyncio.sleep(RETRY_BACKOFF_SEC)
+    else:
+      break
   return done, events
 
 
@@ -460,10 +572,13 @@ async def run_tournament(
 ) -> tuple[taskbridge.Finished, Events, bool] | None:
   """Runs two isolated candidates, then an adversarial judge/synthesizer.
 
+  In adaptive mode a verifier PASS on candidate 1 ends the tournament early. If
+  the judge fails, the best candidate's files and summary are restored.
+
   Returns:
-    `(done, events, judged)` of the last turn, or `None` when the workspace
-    could not be snapshotted (the caller then runs the normal single flow).
-    `judged` is False when it fell back to a single candidate.
+    `(done, events, judged)` of the turn whose answer stands, or `None` when the
+    workspace could not be snapshotted (the caller then runs the normal single
+    flow). `judged` is False when it fell back to an unreviewed candidate.
   """
 
   def remaining() -> float:
@@ -476,7 +591,7 @@ async def run_tournament(
     await session.log("tournament: snapshot failed; single candidate")
     return None
   base = prompts.build_instruction(session.instruction, timeout, amap)
-  archived1 = False
+  archived1, summary1, triage = False, "", ""
   try:
     cap = min(int(remaining() * TOURNAMENT_SHARE), TOURNAMENT_MAX_SEC)
     home = scratch / "cand1"
@@ -485,12 +600,27 @@ async def run_tournament(
         session, relay, home,
         base + NOTE_SEP + prompts.candidate_strategy_note(1), cap_sec=cap,
     )
-    await session.log("tournament: cand_1 done")
-    summary1 = ev1.answer or session.final_message
+    await log_turn(session, "cand_1", done1, ev1)
+    summary1 = turn_summary(done1, ev1)
     if session.cancelled.is_set() or remaining() <= TOURNAMENT_NEXT_MIN_SEC:
       await session.log("tournament: too little time or cancelled; single candidate")
       return done1, ev1, False
     gate1 = await checks.deterministic_gate(session, time.monotonic() - started)
+    if os.environ.get(ADAPTIVE_ENV) == "1" and summary1 and not gate1:
+      verdict, triage = await triage_candidate(
+          session, relay, scratch, summary1, amap
+      )
+      if verdict == "PASS":
+        await session.log(
+            "tournament: adaptive early-exit after cand_1 (verifier PASS)"
+        )
+        session.final_message = summary1
+        return done1, ev1, True
+      if session.cancelled.is_set() or remaining() <= TOURNAMENT_NEXT_MIN_SEC:
+        await session.log(
+            "tournament: too little time or cancelled; single candidate"
+        )
+        return done1, ev1, False
     n1 = await tournament.archive_candidate(session, workdir, c1)
     if n1 <= 0:
       await session.log(f"tournament: cand_1 archive gave {n1}; single candidate")
@@ -503,11 +633,12 @@ async def run_tournament(
         session, relay, home,
         base + NOTE_SEP + prompts.candidate_strategy_note(2), cap_sec=cap,
     )
-    await session.log("tournament: cand_2 done")
-    summary2 = ev2.answer or session.final_message
+    await log_turn(session, "cand_2", done2, ev2)
+    summary2 = turn_summary(done2, ev2)
     gate2 = await checks.deterministic_gate(session, time.monotonic() - started)
     n2 = await tournament.archive_candidate(session, workdir, c2)
     if n2 <= 0 or remaining() <= JUDGE_MIN_SEC or session.cancelled.is_set():
+      session.final_message = summary1 or session.final_message
       await tournament.restore_candidate(session, workdir, c1)
       await session.log("tournament: restored cand_1; single candidate")
       return done1, ev1, False
@@ -519,17 +650,100 @@ async def run_tournament(
     prepare_home(home, session, relay)
     done, judge = await chat(
         session, relay, home,
-        prompts.tournament_judge_instruction(session.instruction, amap, candidates),
+        prompts.tournament_judge_instruction(
+            session.instruction, amap, candidates, triage
+        ),
         cap_sec=max(int(remaining() - JUDGE_RESERVE_SEC), 1),
     )
-    await tournament.safe_restore(session, workdir, c1)
-    await session.log("tournament: judge done")
-    return done, judge, True
+    # a judge without a final result counts only if it exited cleanly
+    if judge.answer or (done.code == 0 and turn_summary(done, judge)):
+      await tournament.safe_restore(session, workdir, c1)
+      await session.log("tournament: judge done")
+      return done, judge, True
+    # best valid candidate: one with a summary, then clean format, then cand_1
+    done_b, ev_b, dir_b, summary_b, _ = min(
+        (done1, ev1, c1, summary1, gate1),
+        (done2, ev2, c2, summary2, gate2),
+        key=lambda r: (not r[3], bool(r[4])),
+    )
+    session.final_message = summary_b
+    await session.log(
+        f"tournament: judge failed ({failure_reason(done, judge)});"
+        f" restoring {pathlib.PurePosixPath(dir_b).name}"
+    )
+    if session.cancelled.is_set():
+      await tournament.safe_restore(session, workdir, dir_b)
+    else:
+      # move the judge's partial files aside so only the candidate's remain
+      await tournament.archive_candidate(session, workdir, JUDGE_PARTIAL_DIR)
+      if await tournament.restore_candidate(session, workdir, dir_b) < 0:
+        await session.log("tournament: restore failed")
+    return done_b, ev_b, False
   except (taskbridge.Cancelled, asyncio.CancelledError):
+    session.final_message = summary1 or session.final_message
     if archived1:
       await tournament.safe_restore(session, workdir, c1)
       await session.log("tournament: cancelled; restored cand_1 if workspace empty")
     raise
+
+
+async def log_turn(
+    session: taskbridge.Session,
+    name: str,
+    done: taskbridge.Finished,
+    events: Events,
+) -> None:
+  """Logs whether a tournament turn finished or failed."""
+  if turn_failed(done, events):
+    outcome = f"failed ({failure_reason(done, events)})"
+  else:
+    outcome = "done"
+  await session.log(f"tournament: {name} {outcome}")
+
+
+async def triage_candidate(
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    scratch: pathlib.Path,
+    summary: str,
+    amap: str = "",
+) -> tuple[str, str]:
+  """Runs a bounded fresh-context review of candidate 1's saved deliverables.
+
+  Returns:
+    `(verdict, findings)`. The verdict is PASS only on an explicit PASS from a
+    turn that did not fail; findings are the review text when it is not PASS.
+    The verdict is "SKIPPED" when the verifier is off or time is short.
+  """
+  left = session.time_left()
+  left = float("inf") if left is None else left
+  cap = int(min(left * TRIAGE_SHARE, TRIAGE_MAX_SEC))
+  if (
+      os.environ.get("ENABLE_ENG_VERIFIER", "1") != "1"
+      or session.cancelled.is_set()
+      or left - cap <= TOURNAMENT_NEXT_MIN_SEC
+  ):
+    return "SKIPPED", ""
+  home = scratch / "triage"
+  prepare_home(home, session, relay)
+  with keep_final(session):
+    done, review = await chat(
+        session,
+        relay,
+        home,
+        prompts.verifier_instruction(session.instruction, summary, amap),
+        cap_sec=cap,
+    )
+  report = turn_summary(done, review)
+  verdict = checks.parse_verdict(report, default="NONE")[0]
+  await session.log(f"tournament: triage verdict: {verdict}")
+  await session.log("tournament: triage report: " + clip(report, REPORT_LOG_CHARS))
+  if verdict == "PASS":
+    return verdict, ""
+  # candidate 2 must not see the reviewer's scratch audit
+  with contextlib.suppress(Exception):
+    await session.exec("rm -f /tmp/verify_audit.py", 30)
+  return verdict, report[:TRIAGE_FINDINGS_CHARS]
 
 
 def clip(text: str, limit: int) -> str:
@@ -560,7 +774,8 @@ async def repair(
   await session.log("deliverable check: " + "; ".join(defects[:10]))
   if not enough(FIX_MIN_SEC):
     return
-  await chat(session, relay, home, prompts.fix_instruction(defects))
+  with keep_final(session):
+    await chat(session, relay, home, prompts.fix_instruction(defects))
   if enough(GATE_MIN_SEC):
     left = await checks.deterministic_gate(session, time.monotonic() - started)
     await session.log(f"deliverable check after fix: {len(left)} defects")
@@ -592,14 +807,15 @@ async def verify(
   cap = min(int(remaining() * VERIFY_SHARE), VERIFY_MAX_SEC)
   home = scratch / "verifier"
   prepare_home(home, session, relay)
-  _, review = await chat(
-      session,
-      relay,
-      home,
-      prompts.verifier_instruction(session.instruction, summary, amap),
-      cap_sec=cap,
-  )
-  report = review.answer or session.final_message
+  with keep_final(session):
+    done, review = await chat(
+        session,
+        relay,
+        home,
+        prompts.verifier_instruction(session.instruction, summary, amap),
+        cap_sec=cap,
+    )
+  report = turn_summary(done, review)
   verdict, _ = checks.parse_verdict(report)
   await session.log(f"verifier verdict: {verdict}")
   await session.log("verifier report: " + clip(report, REPORT_LOG_CHARS))
@@ -611,22 +827,24 @@ async def verify(
     return ""
   home = scratch / "repair"
   prepare_home(home, session, relay)
-  _, fixed = await chat(
-      session,
-      relay,
-      home,
-      prompts.repair_from_review_instruction(
-          session.instruction, report, amap
-      ),
-      cap_sec=max(int(remaining() - REPAIR_RESERVE_SEC), 1),
-  )
+  with keep_final(session):
+    _, fixed = await chat(
+        session,
+        relay,
+        home,
+        prompts.repair_from_review_instruction(
+            session.instruction, report, amap
+        ),
+        cap_sec=max(int(remaining() - REPAIR_RESERVE_SEC), 1),
+    )
   if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
     defects = await checks.deterministic_gate(
         session, time.monotonic() - started
     )
     if defects and remaining() > FIX_MIN_SEC:
       await session.log("deliverable check after review: " + "; ".join(defects[:10]))
-      await chat(session, relay, home, prompts.fix_instruction(defects))
+      with keep_final(session):
+        await chat(session, relay, home, prompts.fix_instruction(defects))
   return fixed.answer
 
 

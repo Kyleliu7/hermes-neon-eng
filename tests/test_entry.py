@@ -801,6 +801,7 @@ class TournamentFlowTest(ServeFlowTest):
 
   def tearDown(self):
     os.environ.pop("TOURNAMENT_CANDIDATES", None)
+    os.environ.pop("TOURNAMENT_ADAPTIVE", None)
     os.environ["ENABLE_ENG_VERIFIER"] = "0"
     (tournament.snapshot_baseline, tournament.archive_candidate,
      tournament.restore_candidate, tournament.safe_restore) = self.old_t
@@ -884,6 +885,187 @@ class TournamentFlowTest(ServeFlowTest):
     with self.assertRaises(serve.taskbridge.Cancelled):
       self.flow()
     self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
+
+
+RATE_ERROR = ("custom rate-limited every one of 3 attempts.\n\n"
+              "Provider said: HTTP 429: litellm.RateLimitError: Resource exhausted.")
+
+
+class ErrorMessageTest(unittest.TestCase):
+
+  def test_raw_failures(self):
+    for text in (RATE_ERROR, "hermes exited with code 1 without a final answer.",
+                 "RESOURCE_EXHAUSTED: quota", "litellm.RateLimitError: slow down",
+                 "HTTP 503: unavailable", "502 Bad Gateway", '{"error": {"code": 429}}',
+                 "API call failed after 3 retries: HTTP 500"):
+      self.assertTrue(checks.is_error_message(text), text)
+
+  def test_engineering_summaries_are_not_errors(self):
+    for text in ("", "503 kip governs; the beam is not overloaded.",
+                 "429 plf uplift. The API rate limit clause does not apply.",
+                 "Error budget: 0.5% on the HTTP 500 m run.",
+                 "Standard error: 0.4 mm.", "Too many requests for information remain open."):
+      self.assertFalse(checks.is_error_message(text), text)
+
+  def test_backoff_env(self):
+    for raw, want in (("", [30, 60, 120]), ("1, 2,3,4", [1, 2, 3]), ("soon", [30, 60, 120])):
+      with mock.patch.dict(os.environ, RATE_LIMIT_BACKOFF_SEC=raw):
+        self.assertEqual(serve.backoff_delays(), want)
+
+
+class RateLimitRetryTest(ServeFlowTest):
+  test_zero_request_crash_retries_once = test_crash_is_retried_only_once = None
+  test_failure_after_requests_does_not_retry = test_cancelled_does_not_retry = None
+  test_defects_trigger_one_fix_turn = test_clean_short_or_late_tasks_do_not_fix = None
+
+  def setUp(self):
+    super().setUp()
+    self.waits = []
+    self.old_wait = serve.backoff_wait
+
+    async def wait(session, seconds):
+      self.waits.append(seconds)
+      return True
+    serve.backoff_wait = wait
+
+  def tearDown(self):
+    serve.backoff_wait = self.old_wait
+    super().tearDown()
+
+  def turns(self, texts, code=0, session=None):
+    self.codes = [(code, 0)] * len(texts)
+    self.texts = list(texts)
+    return self.chat(session)
+
+  def test_exponential_backoff_then_success(self):
+    session = FakeSession()
+    _, events = self.turns([RATE_ERROR] * 3 + ["real summary"], session=session)
+    self.assertEqual(self.waits, [30, 60, 120])
+    self.assertEqual(events.answer, "real summary")
+    self.assertIn("rate limited; retrying in 30 s", session.logs)
+
+  def test_at_most_three_retries_and_answer_is_kept(self):
+    session = FakeSession()
+    session.final_message = "good summary"
+    _, events = self.turns([RATE_ERROR] * 4, code=1, session=session)
+    self.assertEqual(len(self.runs), 4)
+    self.assertEqual((events.answer, session.final_message), ("", "good summary"))
+
+  def test_stderr_only_overload_is_retried(self):
+    outcomes = [types.SimpleNamespace(code=1, stderr="Error 503: overloaded", stopped=False),
+                types.SimpleNamespace(code=0, stderr="", stopped=False)]
+
+    async def process(*a, **k):
+      return outcomes.pop(0)
+    serve.taskbridge.run_process = process
+    done, _ = self.chat()
+    self.assertEqual((done.code, self.waits), (0, [30]))
+
+  def test_no_retry_without_time_or_on_clean_answer(self):
+    self.turns([RATE_ERROR], session=FakeSession(left=200))
+    self.turns(["The rate limit of 429 requests is documented."])
+    self.assertEqual((len(self.runs), self.waits), (2, []))
+
+  def test_cancel_ends_backoff_at_once(self):
+    serve.backoff_wait = self.old_wait  # the real 30 s pause
+    session = FakeSession()
+    self.codes, self.texts = [(1, 0)] * 2, [RATE_ERROR] * 2
+
+    async def go(home):
+      asyncio.get_running_loop().call_later(0.05, session.cancelled.set)
+      await asyncio.wait_for(serve.chat(session, Relay(), home, "q"), 5)
+
+    with tempfile.TemporaryDirectory() as d:
+      asyncio.run(go(pathlib.Path(d)))
+    self.assertEqual(len(self.runs), 1)
+
+  def test_failed_review_repair_keeps_worker_answer(self):
+    os.environ["ENABLE_ENG_VERIFIER"] = "1"
+    self.addCleanup(os.environ.__setitem__, "ENABLE_ENG_VERIFIER", "0")
+
+    async def gate(*a):
+      return []
+    checks.deterministic_gate = gate
+    self.codes = [(0, 0)] * 6
+    self.texts = ["worker", "VERDICT: FAIL\n1. gap"] + [RATE_ERROR] * 4
+    self.assertEqual(asyncio.run(serve.solve(FakeSession())), "worker")
+
+
+class AdaptiveTournamentTest(TournamentFlowTest):
+  test_default_is_v4 = test_two_candidates_then_judge = None
+  test_short_task_skips_tournament_with_two_candidates_configured = None
+  test_full_task_with_low_time_is_single_candidate = None
+  test_time_runs_out_after_candidate_one = test_snapshot_failure_falls_back_to_v4 = None
+  test_empty_candidate_two_restores_candidate_one = None
+  test_cancel_during_candidate_two_restores_candidate_one = None
+
+  def run_texts(self, texts, adaptive="1", gates=()):
+    patch = mock.patch.dict(os.environ, TOURNAMENT_CANDIDATES="2",
+                            TOURNAMENT_ADAPTIVE=adaptive, RATE_LIMIT_BACKOFF_SEC="0,0,0")
+    patch.start()
+    self.addCleanup(patch.stop)
+    results = list(gates)
+
+    async def gate(*a):
+      return results.pop(0) if results else []
+    checks.deterministic_gate = gate
+    self.codes = [(0, 0)] * len(texts)
+    self.texts = list(texts)
+    session = FakeSession()
+    return session, asyncio.run(serve.solve(session))
+
+  def test_triage_pass_exits_early(self):
+    self.assertIn('TOURNAMENT_ADAPTIVE: "1"', (ROOT / "submission.yaml").read_text())
+    session, answer = self.run_texts(["cand-one", "ok\nVERDICT: PASS"])
+    self.assertEqual((len(self.runs), answer), (2, "cand-one"))
+    self.assertEqual(session.final_message, "cand-one")
+    self.assertEqual(self.calls, ["snapshot"])
+    self.assertIn("tournament: adaptive early-exit after cand_1 (verifier PASS)", session.logs)
+
+  def test_triage_fail_runs_candidate_two_and_judge(self):
+    _, answer = self.run_texts(
+        ["cand-one", "VERDICT: FAIL\n1. GAP-XYZ", "cand-two", "judge-final"])
+    self.assertEqual((len(self.runs), answer), (4, "judge-final"))
+    self.assertIn("Independent Alternative", self.runs[2])
+    self.assertNotIn("GAP-XYZ", self.runs[2])
+    self.assertIn("VERIFIER TRIAGE", self.runs[3])
+    self.assertIn("GAP-XYZ", self.runs[3])
+
+  def test_unusable_triage_never_exits_early(self):
+    for review in (["no verdict"], [RATE_ERROR] * 4):
+      self.runs.clear()
+      self.archive_counts = [3, 3]
+      _, answer = self.run_texts(["cand-one", *review, "cand-two", "judge-final"])
+      self.assertEqual(answer, "judge-final")
+
+  def test_format_defects_skip_triage(self):
+    self.run_texts(["cand-one", "cand-two", "judge-final"], gates=[["a: bad"]])
+    self.assertEqual(len(self.runs), 3)
+    self.assertNotIn("Peer-Review", "".join(self.runs))
+
+  def test_adaptive_off_is_unconditional_best_of_two(self):
+    _, answer = self.run_texts(["cand-one", "cand-two", "judge-final"], adaptive="0")
+    self.assertEqual((len(self.runs), answer), (3, "judge-final"))
+    self.assertNotIn("VERIFIER TRIAGE", self.runs[2])
+
+  def test_judge_failure_keeps_candidate_one_summary(self):
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    self.archive_counts = [3, 3, 1]
+    session, answer = self.run_texts(
+        ["cand-one", "cand-two"] + [RATE_ERROR] * 4, adaptive="0")
+    self.assertEqual((answer, session.final_message), ("cand-one", "cand-one"))
+    self.assertTrue(any(l.startswith("tournament: judge failed (custom rate-limited")
+                        for l in session.logs))
+    self.assertNotIn("tournament: judge done", session.logs)
+    self.assertEqual(self.calls[-1], "restore /tmp/cand_1")
+
+  def test_judge_failure_prefers_clean_candidate_two(self):
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    self.archive_counts = [3, 3, 1]
+    _, answer = self.run_texts(
+        ["cand-one", "cand-two"] + [RATE_ERROR] * 4, adaptive="0", gates=[["a: bad"], []])
+    self.assertEqual(answer, "cand-two")
+    self.assertEqual(self.calls[-2:], ["archive /tmp/judge_partial", "restore /tmp/cand_2"])
 
 
 class JudgePromptTest(unittest.TestCase):
