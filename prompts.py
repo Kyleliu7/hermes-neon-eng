@@ -10,6 +10,9 @@ Keep the notes short, because they are read on every full task.
 FULL_TASK_SEC = 900
 
 OPTIMIZATION_GUARDS = """Keep a 1–2% safety margin inside tight hard inequality caps whenever feasible.
+Only if the buffered optimum misses a stated cost, savings or objective bound,
+tighten the margin to 0.25–0.5% after verifying the exact formulas at full
+precision against `/tmp/spec_suite.py`.
 Flag any sign change in a recomputed margin immediately. For discrete catalogs,
 equipment lineups, sizing tables or other combinatorial choices, exhaustively
 enumerate the full feasible combination space whenever tractable (<= 10^6 states),
@@ -81,6 +84,10 @@ hard constraint, scenario/load case, geometric exclusion and code/contract rule
 has an explicit, traceable register row (zero unregistered constraints, zero
 fabricated rows)."""
 
+FINAL_REPLY = """Make the final assistant message self-contained. Include final dispositions and
+any holds with release conditions, key verified numbers and margins, exact
+deliverable paths and exact source citations for the governing evidence."""
+
 ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
 
 Phase 1 - Authority and spec-as-code. Read every input file that could matter
@@ -110,7 +117,7 @@ paths (non-empty, valid format, no formula errors, no NaN/Inf), make numbers in
 BOM, tables and memos match the code outputs, and re-run `/tmp/spec_suite.py`
 one last time.
 {GEOMETRY_AND_AUDIT}
-End with a short summary: paths, key results, constraint margins.
+{FINAL_REPLY}
 """
 
 
@@ -282,6 +289,8 @@ write the final deliverables there. Do not trust either summary.
    AND Candidate 2. Preserve every distinct requirement and its citations even
    if one candidate is selected. Remove only demonstrably false or fabricated
    requirements and add any verified omissions.
+   Aggressively consolidate overlapping or redundant rows so every distinct
+   hard constraint family is represented within any stated row cap.
 3. Cross-test Candidate 1 against Candidate 2's spec suite and vice versa. Write
    one unified `/tmp/judge_audit.py` (never in a deliverable folder) that
    independently resolves every disagreement from the inputs and tests EVERY
@@ -298,9 +307,9 @@ write the final deliverables there. Do not trust either summary.
    errors, no NaN/Inf, memo/BOM numbers matching the code. Never trade a hard
    constraint for the objective; re-run `/tmp/judge_audit.py` on the final files.
    If a register is required, verify the final register still covers the union.
-5. End with the selected candidate or synthesis, why it was selected, the
-   verified margins across all hard constraints, and any HOLD / conditional
-   hold with its release conditions.
+5. State which candidate or synthesis you selected and why. Report the
+   verified margins across all hard constraints.
+{FINAL_REPLY}
 
 === CANDIDATES ===
 {listing}

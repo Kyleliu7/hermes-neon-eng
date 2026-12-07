@@ -583,12 +583,14 @@ class PromptsV4Test(unittest.TestCase):
     text = "\n".join((
         prompts.build_instruction("task", prompts.FULL_TASK_SEC),
         prompts.verifier_instruction("task", ""),
+        prompts.repair_from_review_instruction("task", ""),
+        prompts.candidate_strategy_note(2),
         prompts.tournament_judge_instruction("task", "", []),
         prescan.SCAN_SCRIPT,
         checks.GATE_SCRIPT,
     ))
-    for word in ("artifacts/", "dev grader"):
-      self.assertNotIn(word, text)
+    for word in ("artifacts/", "artifacts" + chr(92), "dev grader", "dev-grader", "dev_grader"):
+      self.assertNotIn(word, text.lower())
     self.assertNotRegex(text, r"\b[A-Z]\d{2}\b")
 
 
@@ -885,6 +887,23 @@ class TournamentFlowTest(ServeFlowTest):
 
 
 class JudgePromptTest(unittest.TestCase):
+  def test_adaptive_safety_margin_requires_missed_bound_and_exact_formula_check(self):
+    for prompt in (prompts.ENGINEERING_NOTES, prompts.candidate_strategy_note(2),
+                   prompts.tournament_judge_instruction("task", "", [])):
+      text = " ".join(prompt.split())
+      self.assertIn("1–2% safety margin inside tight hard inequality caps", text)
+      self.assertIn("Only if the buffered optimum misses a stated cost, savings or objective bound, "
+                    "tighten the margin to 0.25–0.5% after verifying the exact formulas at full "
+                    "precision against `/tmp/spec_suite.py`.", text)
+
+  def test_worker_and_judge_require_self_contained_final_messages(self):
+    for prompt in (prompts.ENGINEERING_NOTES, prompts.tournament_judge_instruction("task", "", [])):
+      text = " ".join(prompt.split())
+      for phrase in ("Make the final assistant message self-contained", "final dispositions",
+                     "holds with release conditions", "key verified numbers and margins",
+                     "exact deliverable paths", "exact source citations"):
+        self.assertIn(phrase, text)
+
   def test_pareto_optimization_after_feasibility(self):
     for prompt in (prompts.ENGINEERING_NOTES, prompts.candidate_strategy_note(2),
                    prompts.tournament_judge_instruction("task", "", [])):
@@ -991,6 +1010,8 @@ class JudgePromptTest(unittest.TestCase):
         "deduplicated UNION of verified, source-cited requirements from Candidate 1 AND Candidate 2",
         "Preserve every distinct requirement and its citations even if one candidate is selected",
         "Remove only demonstrably false or fabricated requirements and add any verified omissions",
+        "Aggressively consolidate overlapping or redundant rows so every distinct "
+        "hard constraint family is represented within any stated row cap",
         "verify the final register still covers the union",
     ):
       self.assertIn(phrase, text)

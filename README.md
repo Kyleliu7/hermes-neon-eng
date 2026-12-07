@@ -29,6 +29,10 @@ handled by `taskbridge.py`.
   them against the suite. The worker, verifier and judge cross-check summary
   figures against raw data, audit routing and revisions, and issue a HOLD for
   unresolved governing discrepancies or broken hold points.
+  The default 1–2% safety margin can narrow to 0.25–0.5% only when the buffered
+  optimum misses a stated objective bound and the spec suite verifies formula
+  precision. The final reply includes dispositions, holds, verified numbers and
+  margins, deliverable paths and source citations.
   Short `kit check` stages (< 900 s) skip the pre-scan, playbook, tournament, gate and verifier.
 - **Deliverable gate:** on full tasks with > 180 s left, a zero-model-call script
   checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
@@ -46,7 +50,9 @@ handled by `taskbridge.py`.
   two isolated candidates (Conservative Code-First vs Independent Alternative / Optimization-First,
   each <= min(35% of remaining, 3600 s)), then a fresh-context Adversarial Judge & Synthesizer that
   cross-tests both spec suites in `/tmp/judge_audit.py` and writes the final deliverables, then the
-  deliverable gate (+1 format fix). `tournament.py` records a `(path, mtime, size)` baseline (no
+  deliverable gate (+1 format fix). The judge consolidates overlapping register
+  rows within any stated cap while retaining every verified requirement.
+  `tournament.py` records a `(path, mtime, size)` baseline (no
   input copying), archives only new/modified deliverables to `/tmp/cand_1|2`, and cleans the slate.
   Any snapshot/archive failure, low time or empty candidate falls back to the v4 flow; a cancel
   after candidate 1 restores `/tmp/cand_1` if the workspace is empty. Set
