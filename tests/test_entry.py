@@ -979,6 +979,24 @@ class RateLimitRetryTest(ServeFlowTest):
       asyncio.run(go(pathlib.Path(d)))
     self.assertEqual(len(self.runs), 1)
 
+  def test_crash_keeps_streamed_text(self):
+    self.codes = [(1, 2)]
+    self.assertEqual(asyncio.run(serve.solve(FakeSession(timeout=600))), "hihi")
+
+  def test_failed_verifier_is_logged_as_failed(self):
+    os.environ["ENABLE_ENG_VERIFIER"] = "1"
+    self.addCleanup(os.environ.__setitem__, "ENABLE_ENG_VERIFIER", "0")
+
+    async def gate(*a):
+      return []
+    checks.deterministic_gate = gate
+    self.codes = [(0, 0)] * 5
+    self.texts = ["worker"] + [RATE_ERROR] * 4
+    session = FakeSession()
+    self.assertEqual(asyncio.run(serve.solve(session)), "worker")
+    self.assertTrue(any(l.startswith("verifier failed (") for l in session.logs))
+    self.assertFalse(any(l.startswith("verifier verdict") for l in session.logs))
+
   def test_failed_review_repair_keeps_worker_answer(self):
     os.environ["ENABLE_ENG_VERIFIER"] = "1"
     self.addCleanup(os.environ.__setitem__, "ENABLE_ENG_VERIFIER", "0")
@@ -1037,6 +1055,35 @@ class AdaptiveTournamentTest(TournamentFlowTest):
       self.archive_counts = [3, 3]
       _, answer = self.run_texts(["cand-one", *review, "cand-two", "judge-final"])
       self.assertEqual(answer, "judge-final")
+
+  def test_cancel_during_candidate_two_backoff_uses_safe_restore(self):
+    async def cancel(session, seconds):
+      session.cancelled.set()
+      return False
+
+    with mock.patch.object(serve, "backoff_wait", cancel):
+      session, answer = self.run_texts(["cand-one", RATE_ERROR], adaptive="0")
+    self.assertEqual(answer, "cand-one")
+    self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
+    self.assertNotIn("restore /tmp/cand_1", self.calls)
+    self.assertIn("tournament: restored cand_1; single candidate", session.logs)
+
+  def test_judge_stopped_at_deadline_keeps_its_files(self):
+    fake = serve.taskbridge.run_process
+
+    async def process(argv, session, **kw):
+      out = await fake(argv, session, **kw)
+      if "Tournament Judge" in self.runs[-1]:
+        out.code, out.stopped = -1, True
+      return out
+    serve.taskbridge.run_process = process
+    self.codes = [(0, 0)] * 2 + [(0, 1)]
+    os.environ.update(TOURNAMENT_CANDIDATES="2")
+    self.texts = ["cand-one", "cand-two"]
+    session = FakeSession()
+    self.assertEqual(asyncio.run(serve.solve(session)), "hi")
+    self.assertIn("tournament: judge done", session.logs)
+    self.assertNotIn("archive /tmp/judge_partial", self.calls)
 
   def test_format_defects_skip_triage(self):
     self.run_texts(["cand-one", "cand-two", "judge-final"], gates=[["a: bad"]])

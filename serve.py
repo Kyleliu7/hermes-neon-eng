@@ -411,7 +411,8 @@ async def chat(
   """Runs `hermes chat` on `query_text`.
 
   Retries once after a startup crash, and with a growing pause after a rate-limit
-  or overload failure. A failed turn leaves `session.final_message` as it was.
+  or overload failure. A turn that ends in an error string leaves
+  `session.final_message` as it was.
   """
   query = home / "task.md"
   query.write_text(query_text)
@@ -451,7 +452,7 @@ async def chat(
         log_prefix="hermes: ",
     )
     await report_usage(session, events)
-    if turn_failed(done, events):
+    if checks.is_error_message(events.raw_answer or events.streamed):
       session.final_message = before
     if session.cancelled.is_set():
       break
@@ -639,8 +640,13 @@ async def run_tournament(
     n2 = await tournament.archive_candidate(session, workdir, c2)
     if n2 <= 0 or remaining() <= JUDGE_MIN_SEC or session.cancelled.is_set():
       session.final_message = summary1 or session.final_message
-      await tournament.restore_candidate(session, workdir, c1)
-      await session.log("tournament: restored cand_1; single candidate")
+      # a cancelled session refuses requests, except through safe_restore
+      if session.cancelled.is_set():
+        restored = await tournament.safe_restore(session, workdir, c1)
+      else:
+        restored = await tournament.restore_candidate(session, workdir, c1)
+      outcome = "restored cand_1" if restored >= 0 else "restore of cand_1 failed"
+      await session.log(f"tournament: {outcome}; single candidate")
       return done1, ev1, False
     candidates = [
         {"index": 1, "dir": c1, "summary": summary1, "gate": gate1},
@@ -655,8 +661,8 @@ async def run_tournament(
         ),
         cap_sec=max(int(remaining() - JUDGE_RESERVE_SEC), 1),
     )
-    # a judge without a final result counts only if it exited cleanly
-    if judge.answer or (done.code == 0 and turn_summary(done, judge)):
+    # a judge stopped at the deadline keeps the files it wrote
+    if not turn_failed(done, judge) and (done.stopped or turn_summary(done, judge)):
       await tournament.safe_restore(session, workdir, c1)
       await session.log("tournament: judge done")
       return done, judge, True
@@ -666,7 +672,7 @@ async def run_tournament(
         (done2, ev2, c2, summary2, gate2),
         key=lambda r: (not r[3], bool(r[4])),
     )
-    session.final_message = summary_b
+    session.final_message = summary_b or session.final_message
     await session.log(
         f"tournament: judge failed ({failure_reason(done, judge)});"
         f" restoring {pathlib.PurePosixPath(dir_b).name}"
@@ -677,7 +683,8 @@ async def run_tournament(
       # move the judge's partial files aside so only the candidate's remain
       await tournament.archive_candidate(session, workdir, JUDGE_PARTIAL_DIR)
       if await tournament.restore_candidate(session, workdir, dir_b) < 0:
-        await session.log("tournament: restore failed")
+        await session.log("tournament: restore failed; keeping judge files")
+        await tournament.restore_candidate(session, workdir, JUDGE_PARTIAL_DIR)
     return done_b, ev_b, False
   except (taskbridge.Cancelled, asyncio.CancelledError):
     session.final_message = summary1 or session.final_message
@@ -736,8 +743,15 @@ async def triage_candidate(
     )
   report = turn_summary(done, review)
   verdict = checks.parse_verdict(report, default="NONE")[0]
-  await session.log(f"tournament: triage verdict: {verdict}")
-  await session.log("tournament: triage report: " + clip(report, REPORT_LOG_CHARS))
+  if turn_failed(done, review):
+    await session.log(
+        f"tournament: triage failed ({failure_reason(done, review)})"
+    )
+  else:
+    await session.log(f"tournament: triage verdict: {verdict}")
+    await session.log(
+        "tournament: triage report: " + clip(report, REPORT_LOG_CHARS)
+    )
   if verdict == "PASS":
     return verdict, ""
   # candidate 2 must not see the reviewer's scratch audit
@@ -815,6 +829,9 @@ async def verify(
         prompts.verifier_instruction(session.instruction, summary, amap),
         cap_sec=cap,
     )
+  if turn_failed(done, review):
+    await session.log(f"verifier failed ({failure_reason(done, review)})")
+    return ""
   report = turn_summary(done, review)
   verdict, _ = checks.parse_verdict(report)
   await session.log(f"verifier verdict: {verdict}")
