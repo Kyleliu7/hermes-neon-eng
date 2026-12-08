@@ -44,7 +44,7 @@ def session(servers=()):
 class ConfigTest(unittest.TestCase):
 
   def test_stream_idle_timeout(self):
-    self.assertEqual(serve.STREAM_IDLE_SEC, 300)
+    self.assertEqual(serve.STREAM_IDLE_SEC, 1800)
     cfg = serve.hermes_config(session(), Relay())
     self.assertEqual(cfg["providers"][serve.PROVIDER]["stale_timeout_seconds"], serve.STREAM_IDLE_SEC)
     self.assertEqual(cfg["providers"][serve.PROVIDER]["request_timeout_seconds"], serve.REQUEST_TIMEOUT_SEC)
@@ -783,6 +783,7 @@ class TournamentFlowTest(ServeFlowTest):
     super().setUp()
     self.calls, self.lefts, self.archive_counts = [], [], [3, 3]
     self.snapshot_ok = True
+    self.safe_restore_count = 0
     self.old_t = (tournament.snapshot_baseline, tournament.archive_candidate,
                   tournament.restore_candidate, tournament.safe_restore)
 
@@ -800,7 +801,7 @@ class TournamentFlowTest(ServeFlowTest):
 
     async def safe(s, w, c):
       self.calls.append("safe_restore " + c)
-      return 1
+      return self.safe_restore_count
 
     (tournament.snapshot_baseline, tournament.archive_candidate,
      tournament.restore_candidate, tournament.safe_restore) = snap, archive, restore, safe
@@ -854,8 +855,16 @@ class TournamentFlowTest(ServeFlowTest):
     for line in ("tournament: cand_1 done", "tournament: cand_2 done", "tournament: judge done"):
       self.assertIn(line, session.logs)
 
+  def test_judge_without_files_returns_restored_candidate_summary(self):
+    self.safe_restore_count = 3
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    session, answer = self.flow()
+    self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
+    self.assertEqual((answer, session.final_message), ("cand-one", "cand-one"))
+    self.assertIn("tournament: judge produced no files; restored cand_1", session.logs)
+
   def test_short_task_skips_tournament_with_two_candidates_configured(self):
-    self.assertIn('TOURNAMENT_CANDIDATES: "2"', (ROOT / "submission.yaml").read_text())
+    self.assertIn('TOURNAMENT_CANDIDATES: "1"', (ROOT / "submission.yaml").read_text())
     session, _ = self.flow(FakeSession(timeout=899, left=3000))
     self.assertEqual(self.calls, [])
     self.assertEqual(self.runs, [session.instruction])
@@ -1095,6 +1104,26 @@ class AdaptiveTournamentTest(TournamentFlowTest):
     self.assertEqual(asyncio.run(serve.solve(session)), "hi")
     self.assertIn("tournament: judge done", session.logs)
     self.assertNotIn("archive /tmp/judge_partial", self.calls)
+
+  def test_judge_stopped_without_files_returns_restored_candidate_summary(self):
+    self.safe_restore_count = 3
+    os.environ["ENABLE_ENG_VERIFIER"] = "0"
+    fake = serve.taskbridge.run_process
+
+    async def process(argv, session, **kw):
+      out = await fake(argv, session, **kw)
+      if "Tournament Judge" in self.runs[-1]:
+        out.code, out.stopped = -1, True
+      return out
+
+    serve.taskbridge.run_process = process
+    self.codes = [(0, 0)] * 2 + [(0, 1)]
+    os.environ["TOURNAMENT_CANDIDATES"] = "2"
+    self.texts = ["cand-one", "cand-two"]
+    session = FakeSession()
+    self.assertEqual(asyncio.run(serve.solve(session)), "cand-one")
+    self.assertEqual(session.final_message, "cand-one")
+    self.assertEqual(self.calls[-1], "safe_restore /tmp/cand_1")
 
   def test_format_defects_skip_triage(self):
     self.run_texts(["cand-one", "cand-two", "judge-final"], gates=[["a: bad"]])

@@ -97,7 +97,7 @@ CONTEXT_ENV = "CONTEXT_LENGTH"
 AUX_TIMEOUT_SEC = 1800
 # model calls: request timeout, and how long a stream may stay silent
 REQUEST_TIMEOUT_SEC = 3600
-STREAM_IDLE_SEC = 300
+STREAM_IDLE_SEC = 1800
 TIMEOUTS = {
     "request_timeout_seconds": REQUEST_TIMEOUT_SEC,
     "stale_timeout_seconds": STREAM_IDLE_SEC,
@@ -663,7 +663,11 @@ async def run_tournament(
     )
     # a judge stopped at the deadline keeps the files it wrote
     if not turn_failed(done, judge) and (done.stopped or turn_summary(done, judge)):
-      await tournament.safe_restore(session, workdir, c1)
+      restored = await tournament.safe_restore(session, workdir, c1)
+      if restored > 0:
+        session.final_message = summary1
+        await session.log("tournament: judge produced no files; restored cand_1")
+        return done1, ev1, False
       await session.log("tournament: judge done")
       return done, judge, True
     # best valid candidate: one with a summary, then clean format, then cand_1
