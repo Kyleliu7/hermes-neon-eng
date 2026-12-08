@@ -43,6 +43,17 @@ def session(servers=()):
 
 class ConfigTest(unittest.TestCase):
 
+  def test_stream_idle_timeout(self):
+    self.assertEqual(serve.STREAM_IDLE_SEC, 300)
+    cfg = serve.hermes_config(session(), Relay())
+    self.assertEqual(cfg["providers"][serve.PROVIDER]["stale_timeout_seconds"], serve.STREAM_IDLE_SEC)
+    self.assertEqual(cfg["providers"][serve.PROVIDER]["request_timeout_seconds"], serve.REQUEST_TIMEOUT_SEC)
+    env = serve.hermes_env(Relay(), pathlib.Path("/h"), "/app")
+    for name in ("HERMES_STREAM_STALE_TIMEOUT", "HERMES_API_CALL_STALE_TIMEOUT",
+                 "HERMES_STREAM_READ_TIMEOUT"):
+      self.assertEqual(env[name], str(serve.STREAM_IDLE_SEC))
+    self.assertEqual(env["HERMES_API_TIMEOUT"], str(serve.REQUEST_TIMEOUT_SEC))
+
   def test_provider_is_chat_completions(self):
     cfg = serve.hermes_config(session(), Relay())
     self.assertEqual(cfg["model"]["default"], "gemini-4-neon")

@@ -97,7 +97,7 @@ CONTEXT_ENV = "CONTEXT_LENGTH"
 AUX_TIMEOUT_SEC = 1800
 # model calls: request timeout, and how long a stream may stay silent
 REQUEST_TIMEOUT_SEC = 3600
-STREAM_IDLE_SEC = 1800
+STREAM_IDLE_SEC = 300
 TIMEOUTS = {
     "request_timeout_seconds": REQUEST_TIMEOUT_SEC,
     "stale_timeout_seconds": STREAM_IDLE_SEC,
