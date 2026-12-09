@@ -1,7 +1,7 @@
 # hermes-neon-eng
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) (pinned `v0.22.2`)
-running on `google-cloud/gemini-4-neon` over OpenAI Chat Completions. It is the
+running on `google-cloud/gemini-3.8-flash` over OpenAI Chat Completions. It is the
 `hermes-opus` sample with everything Claude-specific removed.
 
 ## How a task runs
@@ -50,7 +50,8 @@ handled by `taskbridge.py`.
   `/tmp/spec_suite.py` for missing constraints; the repair turn must extend it and re-run it in full.
 - **Logging:** `serve.log` gets the pre-scan size, the verifier verdict and a truncated report,
   and `checks.py: checked N files, M defects` after each deliverable gate.
-- **Tournament:** The submission sets `TOURNAMENT_CANDIDATES=2`. Full tasks with > 2400 s left run
+- **Tournament:** The submission sets `TOURNAMENT_CANDIDATES=1` for a single candidate.
+  With `TOURNAMENT_CANDIDATES=2`, full tasks with > 2400 s left run
   two isolated candidates (Conservative Code-First vs Independent Alternative / Optimization-First,
   each <= min(35% of remaining, 3600 s)), then a fresh-context Adversarial Judge & Synthesizer that
   cross-tests both spec suites in `/tmp/judge_audit.py` and writes the final deliverables, then the
