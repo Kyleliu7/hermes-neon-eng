@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.update(
-    MODEL_NAME="gemini-4-neon",
+    MODEL_NAME="gemini-4-hydrogen",
     MODEL_BASE_URL="http://gateway.test/v1",
     MODEL_API_KEY="k",
 )
@@ -56,7 +56,7 @@ class ConfigTest(unittest.TestCase):
 
   def test_provider_is_chat_completions(self):
     cfg = serve.hermes_config(session(), Relay())
-    self.assertEqual(cfg["model"]["default"], "gemini-4-neon")
+    self.assertEqual(cfg["model"]["default"], "gemini-4-hydrogen")
     self.assertEqual(cfg["model"]["provider"], serve.PROVIDER)
     entry = cfg["providers"][serve.PROVIDER]
     self.assertEqual(entry["api_mode"], "chat_completions")

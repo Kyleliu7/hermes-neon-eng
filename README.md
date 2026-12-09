@@ -1,7 +1,7 @@
 # hermes-neon-eng
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) (pinned `v0.22.2`)
-running on `google-cloud/gemini-3.8-flash` over OpenAI Chat Completions. It is the
+running on `google-cloud/gemini-4-hydrogen` over OpenAI Chat Completions. It is the
 `hermes-opus` sample with everything Claude-specific removed.
 
 ## How a task runs
