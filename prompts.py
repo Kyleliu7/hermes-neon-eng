@@ -111,6 +111,12 @@ independent invalidation ground separately: timing/dates, reviewer
 credentials/registration, revision or superseded status, prior closure and
 missing metadata."""
 
+SCOPE_STATEMENTS = """In engineering memos and reviews, explicitly state applicable boundary/negative conclusions: unaffected items/ratings,
+records/IDs absent from project files, data not used, and who solely holds approval/certification authority."""
+
+FINAL_CONSISTENCY = """Before packaging, verify every distinct entity/plant/zone/circuit individually passes all hard constraints; one passing entity never implies all pass.
+Cross-check every elevation, revision number, status and closing-section recommendation across the entire deliverable for self-contradiction."""
+
 FINAL_REPLY = """Make the final assistant message self-contained. Include final dispositions and
 any holds with release conditions, key verified numbers and margins, exact
 deliverable paths and exact source citations for the governing evidence."""
@@ -147,6 +153,8 @@ BOM, tables and memos match the code outputs, and re-run `/tmp/spec_suite.py`
 one last time.
 {GEOMETRY_AND_AUDIT}
 {REGISTER_RULES}
+{SCOPE_STATEMENTS}
+{FINAL_CONSISTENCY}
 {FINAL_REPLY}
 """
 
@@ -218,6 +226,8 @@ Check compliance with the following rules in scratch and report any gaps.
 {GEOMETRY_AND_AUDIT}
 {SPATIAL_RULES}
 {REGISTER_RULES}
+{SCOPE_STATEMENTS}
+{FINAL_CONSISTENCY}
 {VISION_NOTE}
 5. Report any HOLD / conditional hold and use `VERDICT: FAIL` while it remains.
    End with a verdict line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
@@ -255,6 +265,8 @@ Fix every FAIL item:
 {OPTIMIZATION_GUARDS}
 {SPATIAL_RULES}
 {REGISTER_RULES}
+{SCOPE_STATEMENTS}
+{FINAL_CONSISTENCY}
 3. Update all deliverables cleanly at their required paths, make memo/BOM
    numbers match the code, confirm each file opens correctly, and finish with
    a short summary of the verified margins.
@@ -346,6 +358,8 @@ write the final deliverables there. Do not trust either summary.
 {GEOMETRY_AND_AUDIT}
 {SPATIAL_RULES}
 {REGISTER_RULES}
+{SCOPE_STATEMENTS}
+{FINAL_CONSISTENCY}
 {VISION_NOTE}
 4. Select the superior compliant candidate, or synthesize the best verified
    parts of both (e.g. stricter physics from one, tighter cost from the other).

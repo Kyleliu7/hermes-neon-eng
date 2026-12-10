@@ -1735,6 +1735,26 @@ class PromptsV12Test(unittest.TestCase):
                      "superseded status", "prior closure", "missing metadata"):
         self.assertIn(phrase, text, role)
 
+  def test_explicit_scope_statements_reach_every_role(self):
+    for role, text in self.roles().items():
+      self.assertIn(prompts.SCOPE_STATEMENTS, text, role)
+    for phrase in ("unaffected items/ratings", "records/IDs absent from project files",
+                   "data not used", "solely holds approval/certification authority"):
+      self.assertIn(phrase, prompts.SCOPE_STATEMENTS)
+    for banned in ("artifacts/", "artifacts" + chr(92), "dev grader", "dev-grader", "dev_grader", "hydrogen"):
+      self.assertNotIn(banned, prompts.SCOPE_STATEMENTS.lower())
+
+  def test_entity_gate_and_consistency_reach_every_role(self):
+    for role, text in self.roles().items():
+      self.assertIn(prompts.FINAL_CONSISTENCY, text, role)
+    for phrase in ("Before packaging", "every distinct entity/plant/zone/circuit",
+                   "individually passes all hard constraints", "one passing entity never implies all pass",
+                   "every elevation, revision number, status and closing-section recommendation",
+                   "across the entire deliverable for self-contradiction"):
+      self.assertIn(phrase, prompts.FINAL_CONSISTENCY)
+    for banned in ("artifacts/", "artifacts" + chr(92), "dev grader", "dev-grader", "dev_grader", "hydrogen"):
+      self.assertNotIn(banned, prompts.FINAL_CONSISTENCY.lower())
+
   def test_new_clauses_have_no_banned_references(self):
     text = "\n".join(self.roles().values()) + vision_mcp.GUIDE + vision_mcp.TOOLS[0]["description"]
     for word in ("artifacts/", "dev grader", "dev-grader", "dev_grader", "hydrogen"):
