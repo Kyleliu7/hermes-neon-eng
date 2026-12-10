@@ -8,6 +8,7 @@ DOCX, ZIP or IFC files. IFC geometry checking uses IfcOpenShell when available.
 It never raises, so a broken gate cannot lose an answer.
 """
 
+from dataclasses import dataclass, field
 import json
 import re
 import shlex
@@ -260,7 +261,7 @@ try:
     shipped = json.load(fh)
 except Exception:
   shipped = {}
-defects, ifc_paths = [], []
+defects, ifc_paths, checked_paths = [], [], []
 for p in paths:
   try:
     size = os.path.getsize(p)
@@ -268,6 +269,8 @@ for p in paths:
       continue
     with open(p, "rb") as fh:
       raw = fh.read()
+    if raw:
+      checked_paths.append(p)
     msgs = check(p, raw)
     if p.lower().endswith(".py"):
       msgs += stub_defects(p, raw, shipped)
@@ -283,7 +286,7 @@ if ifc_paths and importlib.util.find_spec("ifcopenshell") is not None:
     if remaining <= 0:
       break
     defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC))]
-print(json.dumps({"checked": len(paths), "defects": defects}))
+print(json.dumps({"checked": len(paths), "checked_paths": checked_paths, "defects": defects}))
 '''
 
 
@@ -333,42 +336,35 @@ async def snapshot_stubs(session) -> bool:
     return False
 
 
-def parse_gate_output(output: str) -> list[str]:
-  """Returns the defect list from the gate script's output, or `[]`."""
+@dataclass
+class GateOutcome:
+  ok: bool = False
+  checked_paths: set[str] = field(default_factory=set)
+  defects: list[str] = field(default_factory=list)
+  checked: int = 0
+
+
+def parse_gate_output(output: str) -> GateOutcome:
+  """Parses the gate report, preserving a clean result and a failed run separately."""
   for line in reversed((output or "").strip().splitlines()):
     if line.startswith("{"):
       try:
-        defects = json.loads(line).get("defects", [])
-      except (ValueError, AttributeError):
-        return []
-      return [str(d)[:500] for d in defects][:50]
-  return []
-
-
-def gate_summary(output: str, defects: int) -> str:
-  """Returns `checked N files, M defects` from the gate script's output."""
-  checked = "?"
-  for line in reversed((output or "").strip().splitlines()):
-    if line.startswith("{"):
-      try:
-        checked = str(int(json.loads(line).get("checked")))
-      except (ValueError, TypeError, AttributeError):
+        payload = json.loads(line)
+        count = payload["checked"]
+        paths, defects = payload["checked_paths"], payload["defects"]
+        if (type(count) is int and isinstance(paths, list)
+            and len(paths) <= count and all(isinstance(p, str) and p for p in paths)
+            and isinstance(defects, list) and all(isinstance(d, str) for d in defects)):
+          return GateOutcome(True, set(paths), [d[:500] for d in defects], count)
+      except (ValueError, KeyError, TypeError):
         pass
       break
-  return f"checked {checked} files, {defects} defects"
+  return GateOutcome()
 
 
-async def deterministic_gate(session, elapsed_sec: float) -> list[str]:
-  """Checks the deliverables in the task container without calling the model.
-
-  Args:
-    session: The task session (needs `workdir`, `write_file` and `exec`).
-    elapsed_sec: Seconds since the task began; picks files modified since then.
-
-  Returns:
-    A list of critical defects as `path: message`; empty when clean or when the
-    gate itself could not run.
-  """
+async def deterministic_gate(session, elapsed_sec: float) -> GateOutcome:
+  """Checks deliverables in the task container and reports execution failures."""
+  outcome = GateOutcome()
   try:
     await session.write_file(GATE_PATH, GATE_SCRIPT)
     result = await session.exec(
@@ -376,12 +372,18 @@ async def deterministic_gate(session, elapsed_sec: float) -> list[str]:
         f" {max(elapsed_sec, 0):.0f}",
         120,
     )
-    output = result.get("output", "")
-    defects = parse_gate_output(output)
-    await session.log(f"checks.py: {gate_summary(output, len(defects))}")
-    return defects
+    if (result.get("exit_code") == 0
+        and not result.get("timed_out") and not result.get("truncated")):
+      outcome = parse_gate_output(result.get("output", ""))
   except Exception:  # pylint: disable=broad-exception-caught
-    return []
+    pass
+  try:
+    summary = (f"checked {outcome.checked} files, {len(outcome.defects)} defects"
+               if outcome.ok else "deliverable gate failed")
+    await session.log(f"checks.py: {summary}")
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
+  return outcome
 
 
 def final_answer(answer: str, fallback: str = "") -> tuple[str, list[str]]:

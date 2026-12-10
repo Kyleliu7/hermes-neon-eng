@@ -14,16 +14,16 @@ import shlex
 from typing import Any
 
 SCAN_PATH = "/tmp/_prescan.py"
-MAX_CHARS = 6500
+MAX_CHARS = 5500
 TRUNCATED = "\n  ... (truncated)"
 
 SCAN_SCRIPT = r'''
 import datetime, email.parser, email.policy, email.utils, os, re, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
 
-root, LIMIT = sys.argv[1], max(0, min(int(sys.argv[2]), 6500))
+root, LIMIT = sys.argv[1], max(0, min(int(sys.argv[2]), 5500))
 SKIP = {"node_modules", "__pycache__", "site-packages"}
-MAX_FILES, MAX_PER_TYPE, MAX_EML, MAX_PROV = 600, 25, 40, 25
+MAX_FILES, MAX_PER_TYPE, MAX_PROV = 600, 25, 25
 REV = re.compile(
     r"(?<![A-Za-z0-9])(rev(?:ision)?[ _.-]?[A-Za-z0-9]{1,3}|r[0-9]{1,2}|v[0-9]{1,2}(?:\.[0-9]+)?"
     r"|addend(?:um|a)|superseded|supersedes|obsolete|final|draft|as[ _-]?built|"
@@ -37,16 +37,12 @@ DOC_REV = re.compile(r"\b(rev(?:ision)?\.?\s*[A-Za-z0-9]{1,4}|addend(?:um|a)\s*[
 
 
 def walk():
-  n = 0
   for d, dirs, files in os.walk(root):
     dirs[:] = sorted(x for x in dirs if not x.startswith(".") and x not in SKIP
                      and os.path.join(d, x) != "/tmp")
     for f in sorted(files):
       if f.startswith("."):
         continue
-      n += 1
-      if n > MAX_FILES:
-        return
       yield os.path.join(d, f)
 
 
@@ -74,7 +70,7 @@ def eml_info(p):
       when = email.utils.parsedate_to_datetime(raw)
       if when and when.tzinfo:
         when = when.astimezone(datetime.timezone.utc)
-      key = when.replace(tzinfo=None).isoformat(" ", "minutes") if when else ""
+      key = when.replace(tzinfo=None).isoformat(" ", "seconds") if when else ""
     except Exception:
       key = ""
     body = ""
@@ -84,12 +80,12 @@ def eml_info(p):
     except Exception:
       pass
     hint = BODY_HINT.search(str(body)[:20000])
-    return (key or header(msg, "Date", 30) or "undated",
+    return (key, key[:16] or header(msg, "Date", 30) or "undated",
             header(msg, "From", 60), header(msg, "To", 100),
             header(msg, "Cc", 100), header(msg, "Subject", 70),
             hint.group(1).lower() if hint else "")
   except Exception:
-    return ("unreadable", "", "", "", "", "")
+    return ("", "unreadable", "", "", "", "", "")
 
 
 def xlsx_sheets(p):
@@ -140,15 +136,17 @@ def doc_provenance(p, ext):
 
 
 groups, emls, flags, sheets, prov = {}, [], [], [], []
-for p in walk():
+for i, p in enumerate(walk()):
   ext = os.path.splitext(p)[1].lower() or "(none)"
+  if ext == ".eml":
+    emls.append((eml_info(p), rel(p)))
+  if i >= MAX_FILES and ext != ".eml":
+    continue
   groups.setdefault(ext, []).append(p)
   base = os.path.basename(p)
   marks = sorted({m.group(1).lower() for m in REV.finditer(os.path.splitext(base)[0])})
   if marks and ext != ".eml":
     flags.append((rel(p), marks))
-  if ext == ".eml" and len(emls) < MAX_EML:
-    emls.append((eml_info(p), rel(p)))
   if ext in (".pdf", ".docx", ".txt", ".md") and len(prov) < MAX_PROV:
     info = doc_provenance(p, ext)
     if info:
@@ -167,11 +165,26 @@ total = sum(len(v) for v in groups.values())
 out.append("Files by type (%d): " % total + ", ".join(
     "%s x%d" % (k, len(v)) for k, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))))
 if emls:
-  out.append("Emails, oldest -> newest (check routing and whether later messages supersede earlier ones):")
-  for i, ((when, frm, to, cc, subj, hint), path) in enumerate(sorted(emls, key=lambda e: (e[0][0], e[1])), 1):
+  title = "Emails, oldest -> newest (check routing and whether later messages supersede earlier ones):"
+  rows = []
+  for i, ((_, when, frm, to, cc, subj, hint), path) in enumerate(
+      sorted(emls, key=lambda e: (e[0][0], e[1])), 1):
     cc_field = " | Cc: " + cc if cc else ""
-    out.append("  %d. Date: %s | From: %s | To: %s%s | Subject: %s | %s%s" % (
+    rows.append("  %d. Date: %s | From: %s | To: %s%s | Subject: %s | %s%s" % (
         i, when, frm, to, cc_field, subj, path, " | mentions: " + hint if hint else ""))
+  omitted = "  ... (older emails truncated)"
+  available = LIMIT - sum(len(line) + 1 for line in out) - len(title) - 1
+  available -= len("\n  ... (truncated)")
+  if sum(len(row) + 1 for row in rows) > available:
+    available -= len(omitted) + 1
+    newest = []
+    for row in reversed(rows):
+      if len(row) + 1 > available:
+        break
+      newest.append(row)
+      available -= len(row) + 1
+    rows = [omitted, *reversed(newest)]
+  out.extend([title, *rows])
 if prov:
   out.append("Document revision/date headers (cross-check cited dates & revisions against source title blocks):")
   for path, revs, dates in prov:

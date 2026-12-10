@@ -145,7 +145,9 @@ elif cmd == "save":
   shutil.rmtree(cand, ignore_errors=True)
   os.makedirs(cand, exist_ok=True)
   saved, everything, total, truncated = [], [], 0, False
-  for p, m, s in walk():
+  required = set(json.loads(flag)) if flag else set()
+  items = sorted(walk(), key=lambda item: item[0] not in required)
+  for p, m, s in items:
     everything.append(p)
     if s > MAX_COPY or total + s > BACKUP_TOTAL:
       truncated = True
@@ -155,6 +157,9 @@ elif cmd == "save":
     shutil.copy2(p, d)
     saved.append(p)
     total += s
+  if required.difference(saved):
+    print(json.dumps({"ok": False}))
+    sys.exit(1)
   if len(everything) >= MAX_FILES:
     truncated = True
   for p in EXTRA:
@@ -229,7 +234,7 @@ async def _run(session, workdir: str, cmd: str, cand_dir: str, flag: str = "") -
     await session.write_file(SCRIPT_PATH, TOURNEY_SCRIPT)
     command = (
         f"python3 {SCRIPT_PATH} {cmd} {shlex.quote(workdir or '/')}"
-        f" {shlex.quote(cand_dir)} {flag}"
+        f" {shlex.quote(cand_dir)} {shlex.quote(flag) if flag else ''}"
     ).rstrip()
     result = await session.exec(command, 300)
     return parse_result(result.get("output", ""))
@@ -282,12 +287,13 @@ async def safe_restore(session, workdir: str, cand_dir: str) -> int:
       cancelled.set()
 
 
-async def checkpoint_workspace(session, workdir: str) -> int:
+async def checkpoint_workspace(session, workdir: str, required=()) -> int:
   """Copies the current workspace files to `CHECKPOINT_DIR`; -1 on failure.
 
-  Unlike `archive_candidate` nothing is removed, so it is safe before a repair.
+  Required paths get backup priority. A missing backup for any required path
+  fails the checkpoint before a repair can begin.
   """
-  return await _run(session, workdir, "save", CHECKPOINT_DIR)
+  return await _run(session, workdir, "save", CHECKPOINT_DIR, json.dumps(sorted(required)))
 
 
 async def rollback_workspace(session, workdir: str) -> int:

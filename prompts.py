@@ -84,22 +84,22 @@ hard constraint, scenario/load case, geometric exclusion and code/contract rule
 has an explicit, traceable register row (zero unregistered constraints, zero
 fabricated rows)."""
 
-VISION_NOTE = """Drawings and images: look at every PNG/JPEG/GIF/WebP drawing, scan and rendered
-PDF page directly with the `view_image` tool (MCP tool `mcp_vision_view_image`;
-arguments: path, question, optional crop as [x0, y0, x1, y1] fractions of the
-image, page for a PDF) instead of decoding pixels as ASCII art or spending shell
-calls on them. Ask specific questions, zoom with crop on small print, and
-cross-check every dimension you read against the text and tables."""
+VISION_NOTE = """Drawings and images: extract text first. Use `view_image` (MCP tool
+`mcp_vision_view_image`) only for drawings or pages with unresolved dimensions,
+coordinates, layouts, or visual notes. Pass the path, a specific question, a
+page number for PDFs, and optional crop fractions [x0, y0, x1, y1] for small
+print. Cross-check dimensions against the text and tables."""
 
 SPATIAL_RULES = """3D / geometry discipline. Build a runnable end-to-end skeleton early (generator,
 saved artifact, independent reader, `/tmp/spec_suite.py`) before deep extraction,
 then refine it. Never invent unrequested background geometry (extra walls,
 enclosures or decorative fixtures the spec does not ask for). Treat flush
-touching (0 mm gap) as a hard clash: keep positive clearance margins (>= 5% or
->= 50 mm where geometry allows) and put every optional or diagnostic element
-under the same strict clash check. Re-derive every anchor, entry and datum
-coordinate directly from the source drawings/specs (use `view_image` on
-drawings), and write `/tmp/spec_suite.py` BEFORE finalizing the design."""
+touching (0 mm gap) as a clash for clearance-governed routing or separation
+checks, unless the task explicitly requires mating, bearing, or structural
+contact. Keep positive clearance margins (>= 5% or >= 50 mm where geometry
+allows) and apply the same clearance checks to optional or diagnostic elements.
+Re-derive every anchor, entry and datum coordinate directly from the source
+drawings and specs, and write `/tmp/spec_suite.py` BEFORE finalizing the design."""
 
 REGISTER_RULES = """Registers and tables. Generate any requirements or compliance register directly
 from the `/tmp/spec_suite.py` assertions: one atomic row per constraint (never
@@ -307,13 +307,16 @@ def tournament_judge_instruction(
     original_instruction: The task's instruction exactly as the evaluator sent it.
     authority_map: Pre-scan inventory text, or "".
     candidates: One dict per candidate with `index`, `dir`, `summary` and `gate`
-      (a list of format-gate defects, empty when clean).
+      (a list of format-gate defects, empty when clean, or None if the gate failed).
     triage: Verifier findings on candidate 1, or "".
   """
   blocks = []
   for c in candidates:
-    gate = c.get("gate") or []
-    gate_text = "; ".join(str(g) for g in gate[:10]) if gate else "clean (no defects)"
+    gate = c.get("gate")
+    if gate is None:
+      gate_text = "gate failed"
+    else:
+      gate_text = "; ".join(str(g) for g in gate[:10]) if gate else "clean (no defects)"
     blocks.append(
         f"--- Candidate {c.get('index')}: files in {c.get('dir')}/ "
         f"(deliverables under {c.get('dir')}/files/<original absolute path>, "

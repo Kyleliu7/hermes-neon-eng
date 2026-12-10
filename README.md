@@ -74,21 +74,22 @@ handled by `taskbridge.py`.
   `ImageContent` block becomes a `MEDIA:` text tag, Chat Completions tool results are text only, and its
   `vision` toolset reads host files, so that toolset stays off). `vision_mcp.py` is a stdlib stdio MCP
   server wired into Hermes's `mcp_servers` (name `vision`; tool `mcp_vision_view_image`). It reads
-  png/jpeg/gif/webp (magic bytes, 8 MB cap) or a PDF page through the relay, optionally crops/enlarges
-  or shrinks it inside the container (PIL when present; otherwise the full image), asks the gateway model
-  about it and returns the answer as text. The key is a `${TASK_MODEL_API_KEY}` reference, never written to
-  `config.yaml`. `ENABLE_VISION_MCP=0` turns it off; `VISION_MODEL` overrides the model;
-  `VISION_NATIVE_IMAGE=1` also returns the image block.
+  small images through the relay. It renders PDF pages and crops or downsizes images in the task
+  container before transferring a PNG of at most 2 MB. It sends the image to the declared `MODEL_NAME`
+  with a 240-second HTTP read timeout and reports gateway failures as MCP tool errors. The key comes
+  from the `${TASK_MODEL_API_KEY}` environment reference. Set `ENABLE_VISION_MCP=0` to disable the tool or
+  `VISION_NATIVE_IMAGE=1` to include the image block in successful responses.
 - **Turn caps:** each stage gets its own `agent.max_turns`: worker/candidates/judge 220
   (`MAX_TURNS_WORKER`), verifier and triage 30 (`MAX_TURNS_VERIFIER`), repair 120 (`MAX_TURNS_REPAIR`).
 - **Unchanged-stub gate:** on full tasks the `.py` files shipped with the task are hashed at start; the gate
   flags `solution.py` (or any `.py` in `/output`) that is byte-identical to its shipped stub or only raises
   `NotImplementedError`/`SystemExit`.
 - **Snapshot-guarded repair:** before each repair turn the workspace files are copied to
-  `/tmp/_repair_checkpoint`; if the gate then reports more defects than before, they are put back
-  (and files created by the repair removed) and the worker's answer stands.
+  `/tmp/_repair_checkpoint`. A failed post-repair gate, additional defects, or a missing previously
+  checked non-empty file triggers rollback.
 - **Playbook additions:** `view_image` for drawings, strict 3D rules (early end-to-end skeleton, no
-  unrequested geometry, 0 mm contact is a clash, >= 5% / 50 mm clearance, coordinates re-derived from the
+  unrequested geometry, flush contact clashes in clearance checks unless contact is specified,
+  >= 5% / 50 mm clearance, coordinates re-derived from the
   source before `/tmp/spec_suite.py`) and register rules (one atomic row per constraint, bare IDs, every
   independent invalidation ground checked) reach the worker, verifier, repair and judge prompts.
 

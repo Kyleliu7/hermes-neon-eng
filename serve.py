@@ -231,8 +231,7 @@ def vision_server(session: taskbridge.Session) -> dict[str, Any]:
       "TASK_RELAY_URL": "${TASK_RELAY_URL}",
       "TASK_WORKDIR": session.workdir,
       "VISION_BASE_URL": os.environ["MODEL_BASE_URL"],
-      "VISION_MODEL": os.environ.get("VISION_MODEL")
-      or os.environ.get("MODEL_NAME", ""),
+      "MODEL_NAME": os.environ["MODEL_NAME"],
       "VISION_API_KEY": "${" + KEY_ENV + "}",
   }
   env.update({k: os.environ[k] for k in PROXY_ENV if os.environ.get(k)})
@@ -600,11 +599,11 @@ async def solve(session: taskbridge.Session) -> str:
             prompts.build_instruction(session.instruction, timeout, amap),
         )
       if full:
-        open_defects = await repair(session, relay, home, started)
+        baseline = await repair(session, relay, home, started)
         if not judged:  # the tournament judge already audited the result
           revised = await verify(
               session, relay, pathlib.Path(scratch), started, events, amap,
-              open_defects or 0,
+              baseline,
           )
           if revised:
             events.result = {"text": revised}
@@ -673,7 +672,7 @@ async def run_tournament(
       await session.log("tournament: too little time or cancelled; single candidate")
       return done1, ev1, False
     gate1 = await checks.deterministic_gate(session, time.monotonic() - started)
-    if os.environ.get(ADAPTIVE_ENV) == "1" and summary1 and not gate1:
+    if os.environ.get(ADAPTIVE_ENV) == "1" and summary1 and gate1.ok and not gate1.defects:
       verdict, triage = await triage_candidate(
           session, relay, scratch, summary1, amap
       )
@@ -715,8 +714,8 @@ async def run_tournament(
       await session.log(f"tournament: {outcome}; single candidate")
       return done1, ev1, False
     candidates = [
-        {"index": 1, "dir": c1, "summary": summary1, "gate": gate1},
-        {"index": 2, "dir": c2, "summary": summary2, "gate": gate2},
+        {"index": 1, "dir": c1, "summary": summary1, "gate": gate1.defects if gate1.ok else None},
+        {"index": 2, "dir": c2, "summary": summary2, "gate": gate2.defects if gate2.ok else None},
     ]
     home = scratch / "judge"
     prepare_home(home, session, relay)
@@ -740,7 +739,7 @@ async def run_tournament(
     done_b, ev_b, dir_b, summary_b, _ = min(
         (done1, ev1, c1, summary1, gate1),
         (done2, ev2, c2, summary2, gate2),
-        key=lambda r: (not r[3], bool(r[4])),
+        key=lambda r: (not r[3], not r[4].ok or bool(r[4].defects)),
     )
     session.final_message = summary_b or session.final_message
     await session.log(
@@ -838,18 +837,23 @@ def clip(text: str, limit: int) -> str:
   return f"{text[:limit].rstrip()} ... [truncated, {len(text)} chars]"
 
 
-async def rollback_if_worse(
-    session: taskbridge.Session, saved: int, before: int, after: int
-) -> bool:
-  """Restores the pre-repair deliverables when a repair left more defects."""
-  if saved < 0 or after <= before:
-    return False
+async def reject_repair(
+    session: taskbridge.Session, before: checks.GateOutcome, after: checks.GateOutcome
+) -> checks.GateOutcome:
+  """Rolls back an unverified or regressed repair and reports the resulting gate."""
+  if not after.ok:
+    reason = "post-repair gate failed or could not run"
+  elif before.checked_paths - after.checked_paths:
+    reason = "previously checked non-empty files are missing from the gate"
+  elif len(after.defects) > len(before.defects):
+    reason = f"defects increased ({len(before.defects)} -> {len(after.defects)})"
+  else:
+    return after
   restored = await tournament.rollback_workspace(session, session.workdir)
   await session.log(
-      f"repair made it worse ({before} -> {after} defects);"
-      f" rolled back ({'ok' if restored >= 0 else 'failed'})"
+      f"repair rejected ({reason}); rolled back ({'ok' if restored >= 0 else 'failed'})"
   )
-  return restored >= 0
+  return before if restored >= 0 else checks.GateOutcome()
 
 
 async def repair(
@@ -857,40 +861,49 @@ async def repair(
     relay: taskbridge.Relay,
     home: pathlib.Path,
     started: float,
-) -> int | None:
-  """Checks the deliverables; runs at most one Hermes turn to fix defects.
-
-  The deliverables are saved before the repair turn and put back if the turn
-  leaves more defects than it found, so a repair never makes things worse.
-
-  Returns:
-    The number of defects left, or None when the gate did not run.
-  """
+) -> checks.GateOutcome:
+  """Runs the gate and at most one guarded turn to fix defects."""
 
   def enough(seconds: float) -> bool:
     left = session.time_left()
     return not session.cancelled.is_set() and (left is None or left > seconds)
 
   if not enough(GATE_MIN_SEC):
-    return None
-  defects = await checks.deterministic_gate(session, time.monotonic() - started)
-  if not defects:
-    return 0
-  await session.log("deliverable check: " + "; ".join(defects[:10]))
+    return checks.GateOutcome()
+  before = await checks.deterministic_gate(session, time.monotonic() - started)
+  if not before.ok or not before.defects:
+    return before
+  await session.log("deliverable check: " + "; ".join(before.defects[:10]))
   if not enough(FIX_MIN_SEC):
-    return len(defects)
+    return before
   fix_home = home.parent / "fix"
   prepare_home(fix_home, session, relay, "repair")
-  saved = await tournament.checkpoint_workspace(session, session.workdir)
-  with keep_final(session):
-    await chat(session, relay, fix_home, prompts.fix_instruction(defects))
-  if not enough(GATE_MIN_SEC):
-    return len(defects)
-  left = await checks.deterministic_gate(session, time.monotonic() - started)
-  await session.log(f"deliverable check after fix: {len(left)} defects")
-  if await rollback_if_worse(session, saved, len(defects), len(left)):
-    return len(defects)
-  return len(left)
+  if not await save_repair_checkpoint(session, before) or not enough(FIX_MIN_SEC):
+    return before
+  after = checks.GateOutcome()
+  try:
+    left = session.time_left()
+    cap = None if left is None else left - GATE_MIN_SEC
+    with keep_final(session):
+      await chat(
+          session, relay, fix_home, prompts.fix_instruction(before.defects), cap_sec=cap,
+      )
+    if enough(GATE_MIN_SEC):
+      after = await checks.deterministic_gate(session, time.monotonic() - started)
+  finally:
+    outcome = await reject_repair(session, before, after)
+  return outcome
+
+
+async def save_repair_checkpoint(session, baseline: checks.GateOutcome) -> bool:
+  if not baseline.ok:
+    return False
+  saved = await tournament.checkpoint_workspace(
+      session, session.workdir, baseline.checked_paths
+  )
+  if saved < 0:
+    await session.log("repair skipped: could not checkpoint checked deliverables")
+  return saved >= 0
 
 
 async def verify(
@@ -900,7 +913,7 @@ async def verify(
     started: float,
     worker: Events,
     amap: str = "",
-    baseline: int = 0,
+    baseline: checks.GateOutcome | None = None,
 ) -> str:
   """Runs a fresh-context peer review and at most one repair turn on FAIL.
 
@@ -943,32 +956,39 @@ async def verify(
     return ""
   home = scratch / "repair"
   prepare_home(home, session, relay, "repair")
-  saved = await tournament.checkpoint_workspace(session, session.workdir)
-  with keep_final(session):
-    _, fixed = await chat(
-        session,
-        relay,
-        home,
-        prompts.repair_from_review_instruction(
-            session.instruction, report, amap
-        ),
-        cap_sec=max(int(remaining() - REPAIR_RESERVE_SEC), 1),
-    )
-  if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
-    defects = await checks.deterministic_gate(
-        session, time.monotonic() - started
-    )
-    if defects and remaining() > FIX_MIN_SEC:
-      await session.log("deliverable check after review: " + "; ".join(defects[:10]))
-      with keep_final(session):
-        await chat(session, relay, home, prompts.fix_instruction(defects))
-      if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
-        defects = await checks.deterministic_gate(
-            session, time.monotonic() - started
-        )
-    if await rollback_if_worse(session, saved, baseline, len(defects)):
-      return ""  # the worker's answer describes the restored files
-  return fixed.answer
+  if baseline is None or not await save_repair_checkpoint(session, baseline):
+    return ""
+  if session.cancelled.is_set() or remaining() <= REPAIR_MIN_SEC:
+    return ""
+  after = checks.GateOutcome()
+  try:
+    with keep_final(session):
+      _, fixed = await chat(
+          session,
+          relay,
+          home,
+          prompts.repair_from_review_instruction(
+              session.instruction, report, amap
+          ),
+          cap_sec=(None if session.time_left() is None else remaining() - REPAIR_RESERVE_SEC),
+      )
+    if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
+      after = await checks.deterministic_gate(session, time.monotonic() - started)
+      if (after.ok and 0 < len(after.defects) <= len(baseline.defects)
+          and baseline.checked_paths <= after.checked_paths
+          and remaining() > FIX_MIN_SEC):
+        await session.log("deliverable check after review: " + "; ".join(after.defects[:10]))
+        defects = after.defects
+        after = checks.GateOutcome()
+        with keep_final(session):
+          await chat(session, relay, home, prompts.fix_instruction(defects),
+                     cap_sec=remaining() - GATE_MIN_SEC)
+        after = (await checks.deterministic_gate(session, time.monotonic() - started)
+                 if remaining() > GATE_MIN_SEC and not session.cancelled.is_set()
+                 else checks.GateOutcome())
+  finally:
+    accepted = await reject_repair(session, baseline, after)
+  return fixed.answer if accepted is after else ""
 
 
 if __name__ == "__main__":

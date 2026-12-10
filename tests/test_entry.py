@@ -1,3 +1,4 @@
+import base64
 """Offline tests: config generation, prompts and checks. Run: python -m unittest."""
 
 import asyncio
@@ -5,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -252,7 +254,9 @@ class GateTest(unittest.TestCase):
       out = subprocess.run([sys.executable, str(script), str(workdir), "3600"],
                            env={**os.environ, "PYTHONPATH": str(stub.parent)},
                            capture_output=True, text=True, check=True, timeout=60).stdout
-    return checks.parse_gate_output(out)
+    outcome = checks.parse_gate_output(out)
+    self.assertTrue(outcome.ok)
+    return outcome.defects
 
   def test_valid_files_pass(self):
     self.assertEqual(self.run_gate({
@@ -322,8 +326,8 @@ class GateTest(unittest.TestCase):
       workdir = "/app"
       async def write_file(self, *a):
         raise RuntimeError("boom")
-    self.assertEqual(asyncio.run(checks.deterministic_gate(Broken(), 5)), [])
-    self.assertEqual(checks.parse_gate_output("garbage {bad"), [])
+    self.assertFalse(asyncio.run(checks.deterministic_gate(Broken(), 5)).ok)
+    self.assertFalse(checks.parse_gate_output("garbage {bad").ok)
 
 
 class FakeSession:
@@ -350,6 +354,10 @@ class ServeFlowTest(unittest.TestCase):
     self.runs, self.codes = [], []
     self.old = (serve.taskbridge.run_process, serve.RETRY_BACKOFF_SEC, serve.hermes_env,
                 checks.deterministic_gate)
+    async def checkpoint(*a):
+      return 0
+    self.addCleanup(setattr, tournament, "checkpoint_workspace", tournament.checkpoint_workspace)
+    tournament.checkpoint_workspace = checkpoint
     serve.RETRY_BACKOFF_SEC = 0
     serve.hermes_env = lambda *a: {}
     serve.taskbridge.run_process = self.fake_process
@@ -397,7 +405,7 @@ class ServeFlowTest(unittest.TestCase):
   def solve(self, session, gate_results):
     results = list(gate_results)
     async def gate(*a):
-      return results.pop(0)
+      return checks.GateOutcome(True, defects=results.pop(0))
     checks.deterministic_gate = gate
     self.codes = [(0, 1)] * 3
     with tempfile.TemporaryDirectory():
@@ -439,7 +447,7 @@ class VerifierTest(ServeFlowTest):
     self.texts = list(texts)
     async def gate(*a):
       self.gates += 1
-      return []
+      return checks.GateOutcome(True)
     checks.deterministic_gate = gate
     self.codes = [(0, 1)] * 5
     return asyncio.run(serve.solve(session))
@@ -511,6 +519,19 @@ class PrescanTest(unittest.TestCase):
     self.assertIn("Date: 2025-02-03 09:00 | From: a@x.test | To:  | Subject: Kickoff", out)
     self.assertIn("mentions: supersedes", out)
     self.assertNotIn("Cc:", out)
+
+  def test_latest_emails_survive_walk_and_output_caps(self):
+    files = {f"a/{i:04}.eml": EML.format(
+        d="Mon, 03 Feb 2025 09:00:00 +0000", s="Old instructions", b="hi")
+             for i in range(602)}
+    files["z/first.eml"] = EML.format(
+        d="Wed, 05 Mar 2025 09:00:59 +0000", s="Controlling update", b="supersedes")
+    files["z/last.eml"] = EML.format(
+        d="Wed, 05 Mar 2025 09:00:01 +0000", s="Prior update", b="hi")
+    out = self.scan(files, limit=525)
+    self.assertLess(out.index("Prior update"), out.index("Controlling update"))
+    self.assertIn("older emails truncated", out)
+    self.assertLessEqual(len(out), 525)
 
   def test_eml_routing_and_folded_cc_truncation(self):
     message = (
@@ -660,13 +681,19 @@ class LoggingWiringTest(VerifierTest):
       async def write_file(self, *a):
         pass
       async def exec(self, *a):
-        return {"output": '{"checked": 7, "defects": []}'}
+        return {"exit_code": 0, "output": '{"checked": 7, "checked_paths": ["/output/a"], "defects": []}'}
       async def log(self, t):
         self.logs.append(t)
     s = S()
-    self.assertEqual(asyncio.run(self.old[3](s, 5)), [])
+    self.assertEqual(asyncio.run(self.old[3](s, 5)),
+                     checks.GateOutcome(True, {"/output/a"}, [], 7))
     self.assertIn("checks.py: checked 7 files, 0 defects", s.logs)
-    self.assertEqual(checks.gate_summary("garbage", 2), "checked ? files, 2 defects")
+    for status in ({"exit_code": 1}, {"timed_out": True}, {"truncated": True},
+                   {"output": '{"checked": 0, "checked_paths": [], "defects": "bad"}'}):
+      with self.subTest(status=status):
+        result = asyncio.run(s.exec())
+        with mock.patch.object(s, "exec", return_value={**result, **status}):
+          self.assertFalse(asyncio.run(self.old[3](s, 5)).ok)
 
 
 
@@ -681,7 +708,6 @@ class LocalSession:
     pathlib.Path(self.tmp, pathlib.Path(path).name).write_text(content)
 
   async def exec(self, command, timeout=120):
-    import shlex
     argv = shlex.split(command)
     argv[0], argv[1] = sys.executable, str(pathlib.Path(self.tmp, pathlib.Path(argv[1]).name))
     env = dict(os.environ, TOURNEY_TMP=self.tmp, TOURNEY_OUT=self.out)
@@ -808,7 +834,7 @@ class TournamentFlowTest(ServeFlowTest):
      tournament.restore_candidate, tournament.safe_restore) = snap, archive, restore, safe
 
     async def gate(*a):
-      return []
+      return checks.GateOutcome(True)
     checks.deterministic_gate = gate
     os.environ["ENABLE_ENG_VERIFIER"] = "1"  # must still be skipped after a judge
 
@@ -1009,7 +1035,7 @@ class RateLimitRetryTest(ServeFlowTest):
     self.addCleanup(os.environ.__setitem__, "ENABLE_ENG_VERIFIER", "0")
 
     async def gate(*a):
-      return []
+      return checks.GateOutcome(True)
     checks.deterministic_gate = gate
     self.codes = [(0, 0)] * 5
     self.texts = ["worker"] + [RATE_ERROR] * 4
@@ -1023,7 +1049,7 @@ class RateLimitRetryTest(ServeFlowTest):
     self.addCleanup(os.environ.__setitem__, "ENABLE_ENG_VERIFIER", "0")
 
     async def gate(*a):
-      return []
+      return checks.GateOutcome(True)
     checks.deterministic_gate = gate
     self.codes = [(0, 0)] * 6
     self.texts = ["worker", "VERDICT: FAIL\n1. gap"] + [RATE_ERROR] * 4
@@ -1046,7 +1072,7 @@ class AdaptiveTournamentTest(TournamentFlowTest):
     results = list(gates)
 
     async def gate(*a):
-      return results.pop(0) if results else []
+      return checks.GateOutcome(True, defects=results.pop(0) if results else [])
     checks.deterministic_gate = gate
     self.codes = [(0, 0)] * len(texts)
     self.texts = list(texts)
@@ -1340,11 +1366,10 @@ WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 32
 class VisionToolTest(unittest.TestCase):
 
   def setUp(self):
-    self.files, self.asked, self.reshaped = {}, [], []
+    self.files, self.asked = {}, []
     self.patches = [
-        mock.patch.object(vision_mcp, "read_bytes", self.read),
+        mock.patch.object(vision_mcp, "prepare_image", self.prepare),
         mock.patch.object(vision_mcp, "ask_model", self.ask),
-        mock.patch.object(vision_mcp, "reshape", self.reshape),
         mock.patch.dict(os.environ, TASK_WORKDIR="/app", VISION_NATIVE_IMAGE="0"),
     ]
     for p in self.patches:
@@ -1354,18 +1379,14 @@ class VisionToolTest(unittest.TestCase):
     for p in self.patches:
       p.stop()
 
-  def read(self, path):
+  def prepare(self, path, box, page):
     if path not in self.files:
       raise ValueError(f"no such file {path}")
-    return self.files[path]
+    return self.files[path], path
 
   def ask(self, data, mime, question):
     self.asked.append((mime, len(data), question))
     return "ANSWER about the drawing"
-
-  def reshape(self, path, data, box):
-    self.reshaped.append(box)
-    return data, "cropped and enlarged"
 
   def test_magic_bytes(self):
     for data, mime in ((PNG, "image/png"), (JPEG, "image/jpeg"),
@@ -1386,49 +1407,23 @@ class VisionToolTest(unittest.TestCase):
     vision_mcp.view_image("a.png")
     self.assertEqual(self.asked[-1][2], vision_mcp.DEFAULT_QUESTION)
 
-  def test_extension_does_not_matter_only_bytes(self):
-    self.files["/app/drawing.png"] = b"not really an image\n"
-    out = vision_mcp.view_image("drawing.png")
-    self.assertIn("not a png/jpeg/gif/webp", out[0]["text"])
-    self.assertEqual(self.asked, [])
-    self.files["/app/bin.png"] = b"\x00\x01\x02" * 10
-    self.assertIn("binary file", vision_mcp.view_image("bin.png")[0]["text"])
-    self.files["/app/real.dat"] = PNG
-    self.assertIn("image/png", vision_mcp.view_image("/app/real.dat")[0]["text"])
-
-  def test_size_cap_without_pil_is_rejected(self):
-    self.files["/app/big.png"] = PNG + b"\x00" * vision_mcp.MAX_IMAGE
-    out = vision_mcp.view_image("big.png")
-    self.assertIn("over the 8 MB limit", out[0]["text"])
-    self.assertEqual(self.asked, [])
-    self.assertEqual(self.reshaped, [None])  # a downscale was attempted first
-
-  def test_crop_validation_and_pass_through(self):
-    self.files["/app/a.png"] = PNG
+  def test_invalid_image_and_crop(self):
+    self.files["/app/drawing.png"] = b"not really an image"
+    with self.assertRaisesRegex(ValueError, "unsupported image"):
+      vision_mcp.view_image("drawing.png")
     for bad in ([0, 0, 2, 1], [0.5, 0.5, 0.2, 0.9], [0, 0, 1], "x"):
-      self.assertIn("crop must be", vision_mcp.view_image("a.png", crop=bad)[0]["text"])
-    out = vision_mcp.view_image("a.png", "q", crop=[0.1, 0.1, 0.5, 0.5])
-    self.assertEqual(self.reshaped, [[0.1, 0.1, 0.5, 0.5]])
-    self.assertIn("cropped and enlarged", out[0]["text"])
+      with self.assertRaisesRegex(ValueError, "crop must be"):
+        vision_mcp.view_image("drawing.png", crop=bad)
+    self.assertEqual(self.asked, [])
 
   def test_missing_file_and_empty_path_never_crash(self):
-    self.assertIn("path is required", vision_mcp.view_image("")[0]["text"])
-    out = []
-    vision_mcp.send = out.append
-    try:
+    with self.assertRaisesRegex(ValueError, "path is required"):
+      vision_mcp.view_image("")
+    with mock.patch.object(vision_mcp, "send") as send:
       vision_mcp.call(7, {"name": "view_image", "arguments": {"path": "nope.png"}})
-    finally:
-      vision_mcp.send = lambda m: None
-    self.assertTrue(out[0]["result"]["isError"])
-    self.assertIn("no such file", out[0]["result"]["content"][0]["text"])
-
-  def test_model_failure_is_text(self):
-    self.files["/app/a.png"] = PNG
-    def boom(*a):
-      raise OSError("gateway down")
-    with mock.patch.object(vision_mcp, "ask_model", boom):
-      out = vision_mcp.view_image("a.png")
-    self.assertIn("vision model call failed (gateway down)", out[0]["text"])
+    result = send.call_args.args[0]["result"]
+    self.assertTrue(result["isError"])
+    self.assertIn("no such file", result["content"][0]["text"])
 
   def test_native_image_block_is_opt_in(self):
     self.files["/app/a.png"] = PNG
@@ -1436,14 +1431,6 @@ class VisionToolTest(unittest.TestCase):
       out = vision_mcp.view_image("a.png")
     self.assertEqual([b["type"] for b in out], ["image", "text"])
     self.assertEqual(out[0]["mimeType"], "image/png")
-
-  def test_pdf_page_is_rendered(self):
-    self.files["/app/d.pdf"] = b"%PDF-1.4 x"
-    with mock.patch.object(vision_mcp, "render_pdf_page", lambda p, n: (PNG, f"{p} page {n}")):
-      out = vision_mcp.view_image("d.pdf", page=3)
-    self.assertIn("/app/d.pdf page 3", out[0]["text"])
-    with mock.patch.object(vision_mcp, "render_pdf_page", lambda p, n: (None, "no renderer")):
-      self.assertIn("no renderer", vision_mcp.view_image("d.pdf")[0]["text"])
 
   def test_stdio_protocol(self):
     reqs = "\n".join(json.dumps(m) for m in (
@@ -1460,6 +1447,64 @@ class VisionToolTest(unittest.TestCase):
     self.assertIn("path is required", got[3]["result"]["content"][0]["text"])
 
 
+class VisionPreparationTest(unittest.TestCase):
+
+  def test_container_prepares_before_any_read_file(self):
+    for source, page, printed_page in (("/app/large.pdf", None, 1),
+                                       ("/app/drawing.dat", 3, 3),
+                                       ("/app/large.png", None, 0)):
+      with self.subTest(path=source):
+        routes = []
+        box = [0.1, 0.2, 0.6, 0.9]
+        def relay(route, **fields):
+          routes.append(route)
+          if route == "read_file":
+            self.assertEqual(fields["path"], stem + ".png")
+            return {"ok": True, "content_b64": base64.b64encode(PNG).decode()}
+          command = shlex.split(fields["command"])
+          if command[0] == "rm":
+            return {"exit_code": 0}
+          self.assertEqual(command[:3], ["python3", "-c", vision_mcp.PREPARE_SCRIPT])
+          path, dest, crop, number, maxdim, maxbytes, _ = json.loads(command[3])
+          self.assertEqual((path, dest, crop, number), (source, stem, box, page))
+          self.assertEqual((maxdim, maxbytes), (2400, 2_000_000))
+          return {"exit_code": 0, "output": f"prepared {printed_page}"}
+        tag = "test-render"
+        stem = f"/tmp/.vi-{tag}"
+        with (mock.patch.object(vision_mcp.uuid, "uuid4", return_value=types.SimpleNamespace(hex=tag)),
+              mock.patch.object(vision_mcp, "relay", side_effect=relay)):
+          data, label = vision_mcp.prepare_image(source, box, page)
+        self.assertEqual(data, PNG)
+        self.assertIn("cropped", label)
+        if printed_page:
+          self.assertIn(f"page {printed_page}", label)
+        self.assertEqual(routes, ["exec", "read_file", "exec"])
+
+  def test_gateway_timeout_declared_model_and_mcp_errors(self):
+    valid = b'{"choices":[{"message":{"content":"drawing details"}}]}'
+    for status, payload in ((200, valid), (401, b""), (429, b""), (503, b""),
+                            (200, b"not JSON"), (200, b'{"choices":[]}'),
+                            (200, b'{"choices":[{"message":{"content":" "}}]}'),
+                            (200, b'{"choices":[{"message":{"content":{}}}]}')):
+      with self.subTest(status=status, payload=payload):
+        def fetch(request, *, timeout):
+          self.assertEqual(timeout, 240)
+          self.assertEqual(json.loads(request.data)["model"], "declared")
+          if status != 200:
+            raise vision_mcp.urllib.error.HTTPError(request.full_url, status, "", {}, None)
+          return io.BytesIO(payload)
+        with (mock.patch.dict(os.environ, MODEL_NAME="declared", VISION_MODEL="ignored",
+                              VISION_BASE_URL="https://gateway.test/v1"),
+              mock.patch.object(vision_mcp, "prepare_image", return_value=(PNG, "drawing")),
+              mock.patch.object(vision_mcp.urllib.request, "urlopen", side_effect=fetch),
+              mock.patch.object(vision_mcp, "send") as send):
+          vision_mcp.call(7, {"name": "view_image", "arguments": {"path": "drawing.png"}})
+        result = send.call_args.args[0]["result"]
+        self.assertEqual(result["isError"], payload != valid)
+        if status != 200:
+          self.assertIn(f"HTTP {status}", result["content"][0]["text"])
+
+
 class VisionWiringTest(unittest.TestCase):
 
   def test_vision_server_is_configured_without_the_key(self):
@@ -1468,6 +1513,7 @@ class VisionWiringTest(unittest.TestCase):
     self.assertTrue(entry["args"][0].endswith("vision_mcp.py"))
     self.assertEqual(entry["env"]["VISION_BASE_URL"], "http://gateway.test/v1")
     self.assertEqual(entry["env"]["TASK_WORKDIR"], "/app")
+    self.assertEqual(entry["env"]["MODEL_NAME"], os.environ["MODEL_NAME"])
     self.assertEqual(entry["env"]["VISION_API_KEY"], "${TASK_MODEL_API_KEY}")
     self.assertIn("tools", cfg["mcp_servers"])
     self.assertNotIn('"k"', json.dumps(cfg))
@@ -1533,7 +1579,9 @@ class StubDetectionTest(GateTest):
         path.write_text(json.dumps({str(work / k): v for k, v in raw.items()}))
       out = subprocess.run([sys.executable, str(script), str(work), "3600"],
                            capture_output=True, text=True, check=True, timeout=60).stdout
-    return checks.parse_gate_output(out)
+    outcome = checks.parse_gate_output(out)
+    self.assertTrue(outcome.ok)
+    return outcome.defects
 
   @staticmethod
   def entry(data):
@@ -1599,7 +1647,10 @@ class CheckpointRollbackTest(TournamentScriptTest):
     (self.out / "result.xlsx").write_text("good")
     (self.work / "solution.py").write_text("v1")
     (self.tmp / "spec_suite.py").write_text("# suite v1")
-    self.assertGreaterEqual(self.run_(tournament.checkpoint_workspace(self.s, str(self.work))), 3)
+    required = {str(self.work / "notes.txt")}
+    self.assertGreaterEqual(
+        self.run_(tournament.checkpoint_workspace(self.s, str(self.work), required)), 3,
+    )
     (self.out / "result.xlsx").write_text("BROKEN")
     (self.work / "solution.py").unlink()
     (self.out / "extra.bin").write_text("new")
@@ -1650,18 +1701,42 @@ class GuardedRepairTest(ServeFlowTest):
   def run_solve(self, session, gates):
     gates = list(gates)
     async def gate(*a):
-      return gates.pop(0) if gates else []
+      result = gates.pop(0) if gates else []
+      return result if isinstance(result, checks.GateOutcome) else checks.GateOutcome(True, defects=result)
     checks.deterministic_gate = gate
     self.codes = [(0, 1)] * 5
     self.texts = ["worker", "repaired"]
     with tempfile.TemporaryDirectory():
       return asyncio.run(serve.solve(session))
 
+  def test_failed_checkpoint_skips_repair(self):
+    with mock.patch.object(tournament, "checkpoint_workspace", return_value=-1):
+      self.run_solve(FakeSession(), [["a: bad"]])
+    self.assertEqual(len(self.runs), 1)
+
   def test_worse_repair_is_rolled_back(self):
     s = FakeSession()
     self.run_solve(s, [["a: bad"], ["a: bad", "b: new"]])
     self.assertEqual(self.calls, ["save", "rollback"])
     self.assertTrue(any("rolled back" in line for line in s.logs))
+
+  def test_deleted_deliverable_or_failed_gate_rolls_back(self):
+    before = checks.GateOutcome(True, {"/output/file"}, ["bad"])
+    for after in (checks.GateOutcome(True), checks.GateOutcome()):
+      with self.subTest(after=after):
+        self.calls.clear()
+        self.run_solve(FakeSession(), [before, after])
+        self.assertEqual(self.calls, ["save", "rollback"])
+
+  def test_review_repair_rolls_back_when_deliverable_is_deleted(self):
+    with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1"):
+      self.texts = ["worker", "VERDICT: FAIL\nMissing detail", "repaired"]
+      self.codes = [(0, 1)] * 3
+      checks.deterministic_gate = mock.AsyncMock(side_effect=[
+          checks.GateOutcome(True, {"/output/file"}), checks.GateOutcome(True),
+      ])
+      self.assertEqual(asyncio.run(serve.solve(FakeSession())), "worker")
+    self.assertEqual(self.calls, ["save", "rollback"])
 
   def test_better_or_equal_repair_is_kept(self):
     self.run_solve(FakeSession(), [["a: bad"], []])
@@ -1717,16 +1792,19 @@ class PromptsV12Test(unittest.TestCase):
     for role in ("worker", "verifier", "judge"):
       text = self.roles()[role]
       self.assertIn("view_image", text, role)
-      self.assertIn("ASCII art", text, role)
+      self.assertIn("extract text first", text, role)
+      self.assertIn("only for drawings or pages with unresolved dimensions", text, role)
+      self.assertIn("coordinates, layouts, or visual notes", text, role)
     self.assertNotIn("view_image", prompts.build_instruction("t", 600))
 
   def test_spatial_rules_reach_every_role(self):
     for role, text in self.roles().items():
       for phrase in ("end-to-end skeleton", "unrequested background geometry",
-                     "flush\ntouching (0 mm gap) as a hard clash", ">= 5% or\n>= 50 mm",
+                     "flush\ntouching (0 mm gap) as a clash for clearance-governed", ">= 5% or >= 50 mm",
+                     "mating, bearing, or structural\ncontact",
                      "BEFORE finalizing the design"):
         self.assertIn(phrase, text, role)
-    self.assertIn("directly from the source drawings", self.roles()["worker"])
+    self.assertIn("directly from the source\ndrawings", self.roles()["worker"])
 
   def test_register_rules_reach_every_role(self):
     for role, text in self.roles().items():

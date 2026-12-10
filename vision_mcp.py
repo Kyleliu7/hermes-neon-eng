@@ -4,8 +4,7 @@ Hermes v0.22.2 cannot show a model pixels returned by a tool: it turns an MCP
 `ImageContent` block into a `MEDIA:<path>` text tag, Chat Completions tool
 results are text only, and its own `vision_analyze` reads files on the host, not
 in the task container. So `view_image` reads the image through the local relay
-(`TASK_RELAY_URL`), checks it by magic bytes and size, optionally crops, zooms or
-renders a PDF page inside the container, asks the multimodal model through the
+(`TASK_RELAY_URL`), after preparing PDFs and large or cropped images inside the container, asks the multimodal model through the
 gateway's Chat Completions endpoint, and returns that model's text answer. With
 `VISION_NATIVE_IMAGE=1` the image block is returned too, for clients that render
 it. Standard library only; every failure comes back as tool text, never a crash.
@@ -22,14 +21,16 @@ import shlex
 import sys
 import threading
 from typing import Any
+import urllib.error
 import urllib.request
 import uuid
 
-MAX_IMAGE = 8 << 20
+MAX_IMAGE = 2_000_000
 MAX_REPLY = 30_000
 MAX_DIM = 2400
 PDF_DPI = 150
-MODEL_TIMEOUT_SEC = 900
+MODEL_TIMEOUT_SEC = 240
+PREP_TIMEOUT_SEC = 40
 IMAGE_MAGIC = (
     (b"\x89PNG\r\n\x1a\n", "image/png"),
     (b"\xff\xd8\xff", "image/jpeg"),
@@ -115,7 +116,7 @@ def relay(route: str, **fields: Any) -> dict[str, Any]:
       method="POST",
       headers={"Content-Type": "application/json"},
   )
-  with OPENER.open(request, timeout=900) as response:
+  with OPENER.open(request, timeout=PREP_TIMEOUT_SEC + 5) as response:
     return json.loads(response.read())
 
 
@@ -132,10 +133,11 @@ def read_bytes(path: str) -> bytes:
   return base64.b64decode(got["content_b64"])
 
 
-def run_in_container(command: str, timeout: int = 120) -> tuple[int, str]:
+def run_in_container(command: str, timeout: int = PREP_TIMEOUT_SEC) -> tuple[int, str]:
   """Runs a shell command in the task container; returns (exit code, output)."""
   got = relay("exec", command=command, timeout_sec=timeout)
-  return int(got.get("exit_code", 1)), str(got.get("output") or "")
+  code = 1 if got.get("timed_out") else int(got.get("exit_code", 1))
+  return code, str(got.get("output") or got.get("error") or "")
 
 
 def valid_crop(crop: Any) -> list[float] | None:
@@ -151,96 +153,81 @@ def valid_crop(crop: Any) -> list[float] | None:
   return box
 
 
-# Runs in the task container: crop (fractions), enlarge small regions, shrink
-# oversized pages. Exit 3 when PIL is missing, so the caller keeps the original.
-PIL_SCRIPT = r'''
-import json, sys
-try:
-  from PIL import Image
-except Exception:
-  sys.exit(3)
-src, dst, box, maxdim = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4])
+# Runs against the original file in the task container before any relay read.
+PREPARE_SCRIPT = r'''
+import json, os, shutil, subprocess, sys
+from PIL import Image
+
+src, dst, box, page, maxdim, maxbytes, dpi = json.loads(sys.argv[1])
+with open(src, "rb") as fh:
+  pdf = fh.read(5) == b"%PDF-"
+if pdf or page is not None or src.lower().endswith(".pdf"):
+  page = page or 1
+  if shutil.which("pdftoppm"):
+    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page),
+                    "-r", str(dpi), "-png", "-singlefile", src, dst + "-page"],
+                   check=True)
+  else:
+    import fitz
+    with fitz.open(src) as doc:
+      if page > len(doc):
+        raise ValueError("PDF page is out of range")
+      doc[page - 1].get_pixmap(dpi=dpi).save(dst + "-page.png")
+  src = dst + "-page.png"
 im = Image.open(src)
-im.load()
-if box:
+if not page and not box and max(im.size) <= maxdim and os.path.getsize(src) <= maxbytes:
+  print("original")
+else:
+  if box:
+    w, h = im.size
+    left, top = int(box[0] * w), int(box[1] * h)
+    im = im.crop((left, top, max(int(box[2] * w), left + 1),
+                  max(int(box[3] * h), top + 1)))
+  if im.mode not in ("RGB", "RGBA", "L"):
+    im = im.convert("RGB")
   w, h = im.size
-  im = im.crop((int(box[0] * w), int(box[1] * h), max(int(box[2] * w), int(box[0] * w) + 1), max(int(box[3] * h), int(box[1] * h) + 1)))
-w, h = im.size
-scale = min(maxdim / max(w, h), 4.0 if box else 1.0)
-if abs(scale - 1.0) > 0.01:
-  im = im.resize((max(int(w * scale), 1), max(int(h * scale), 1)), Image.LANCZOS)
-if im.mode not in ("RGB", "RGBA", "L"):
-  im = im.convert("RGB")
-im.save(dst, "PNG")
+  scale = min(maxdim / max(w, h), 4.0 if box else 1.0)
+  if scale != 1:
+    im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+  while True:
+    im.save(dst + ".png", "PNG")
+    if os.path.getsize(dst + ".png") <= maxbytes:
+      break
+    w, h = im.size
+    im = im.resize((max(1, w * 3 // 4), max(1, h * 3 // 4)), Image.LANCZOS)
+  print("prepared", page or 0)
 '''
 
 
-def render_pdf_page(path: str, page: int) -> tuple[bytes | None, str]:
-  """Renders one PDF page to PNG in the container; returns (bytes, note)."""
-  tag = uuid.uuid4().hex[:12]
-  stem = f"/tmp/.vi-{tag}"
-  quoted, number = shlex.quote(path), max(int(page), 1)
-  fitz = (
-      "import sys,fitz;d=fitz.open(sys.argv[1]);"
-      "p=d[int(sys.argv[2])-1];"
-      f"p.get_pixmap(dpi={PDF_DPI}).save(sys.argv[3])"
-  )
-  command = (
-      f"pdftoppm -f {number} -l {number} -r {PDF_DPI} -png -singlefile"
-      f" {quoted} {stem} 2>/dev/null || python3 -c {shlex.quote(fitz)}"
-      f" {quoted} {number} {stem}.png 2>&1; ls {stem}.png >/dev/null 2>&1"
-  )
-  try:
-    code, output = run_in_container(command, 180)
-    if code != 0:
-      return None, (
-          f"could not render page {number} of {path} (no pdftoppm or PyMuPDF,"
-          f" or the page does not exist): {output.strip()[:300]}"
-      )
-    return read_bytes(f"{stem}.png"), f"{path} page {number}"
-  finally:
-    try:
-      run_in_container(f"rm -f {stem}.png", 30)
-    except Exception:  # pylint: disable=broad-exception-caught
-      pass
-
-
-def reshape(
-    path: str, data: bytes, box: list[float] | None
+def prepare_image(
+    path: str, box: list[float] | None, page: int | None
 ) -> tuple[bytes, str]:
-  """Crops/zooms or shrinks an image in the container; keeps `data` on failure."""
-  oversized = len(data) > MAX_IMAGE
-  if box is None and not oversized:
-    return data, ""
-  tag = uuid.uuid4().hex[:12]
-  src, dst, script = f"/tmp/.vi-{tag}-in", f"/tmp/.vi-{tag}.png", f"/tmp/.vi-{tag}.py"
+  """Transfers the original small image or one compact container-rendered PNG."""
+  stem = f"/tmp/.vi-{uuid.uuid4().hex}"
+  args = json.dumps([path, stem, box, page, MAX_DIM, MAX_IMAGE, PDF_DPI])
   try:
-    relay(
-        "write_file", path=src, append=False,
-        content_b64=base64.b64encode(data).decode(),
+    code, output = run_in_container(
+        f"python3 -c {shlex.quote(PREPARE_SCRIPT)} {shlex.quote(args)}"
     )
-    relay(
-        "write_file", path=script, append=False,
-        content_b64=base64.b64encode(PIL_SCRIPT.encode()).decode(),
-    )
-    code, _ = run_in_container(
-        f"python3 {script} {src} {dst} {shlex.quote(json.dumps(box))}"
-        f" {MAX_DIM}",
-        120,
-    )
-    if code == 0:
-      return read_bytes(dst), "cropped and enlarged" if box else "downscaled"
-    note = (
-        "crop/zoom unavailable (PIL is not installed in the container)"
-        if code == 3
-        else "crop/zoom failed"
-    )
-    return data, note
-  except Exception as exc:  # pylint: disable=broad-exception-caught
-    return data, f"crop/zoom failed: {exc}"
+    lines = output.strip().splitlines()
+    decision = lines[-1] if lines else ""
+    if code != 0:
+      raise ValueError(f"could not prepare {path}: {output.strip()[-400:]}")
+    if decision == "original":
+      return read_bytes(path), path
+    kind, _, number = decision.partition(" ")
+    if kind != "prepared" or not number.isdecimal():
+      raise ValueError(f"could not prepare {path}: missing transfer decision")
+    label = f"{path} page {number}" if number != "0" else path
+    if box:
+      label += " (cropped)"
+    data = read_bytes(f"{stem}.png")
+    if detect_mime(data) != "image/png":
+      raise ValueError("container did not produce a PNG")
+    return data, label
   finally:
     try:
-      run_in_container(f"rm -f {src} {dst} {script}", 30)
+      run_in_container(f"rm -f {stem}.png {stem}-page.png", 5)
     except Exception:  # pylint: disable=broad-exception-caught
       pass
 
@@ -248,9 +235,9 @@ def reshape(
 def ask_model(data: bytes, mime: str, question: str) -> str:
   """Asks the multimodal model about the image over Chat Completions."""
   base = os.environ.get("VISION_BASE_URL", "").rstrip("/")
-  model = os.environ.get("VISION_MODEL", "")
+  model = os.environ.get("MODEL_NAME", "")
   if not base or not model:
-    raise ValueError("no vision model is configured (VISION_BASE_URL/MODEL)")
+    raise ValueError("no vision model is configured (VISION_BASE_URL/MODEL_NAME)")
   body = {
       "model": model,
       "messages": [{
@@ -276,17 +263,20 @@ def ask_model(data: bytes, mime: str, question: str) -> str:
           "Authorization": f"Bearer {os.environ.get('VISION_API_KEY', '')}",
       },
   )
-  with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT_SEC) as response:
-    payload = json.loads(response.read())
-  content = payload["choices"][0]["message"]["content"]
-  if isinstance(content, list):
-    content = "".join(
-        p.get("text", "") for p in content if isinstance(p, dict)
-    )
-  content = str(content or "").strip()
-  if not content:
-    raise ValueError("the vision model returned no text")
-  return content
+  try:
+    with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT_SEC) as response:
+      payload = json.loads(response.read())
+  except urllib.error.HTTPError as exc:
+    raise ValueError(f"vision model HTTP {exc.code}") from exc
+  try:
+    content = payload["choices"][0]["message"]["content"]
+    if isinstance(content, list):
+      content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+  except (KeyError, IndexError, TypeError) as exc:
+    raise ValueError("malformed vision model response") from exc
+  if not isinstance(content, str) or not content.strip():
+    raise ValueError("the vision model returned no usable text")
+  return content.strip()
 
 
 def text(message: str) -> list[dict[str, Any]]:
@@ -308,54 +298,23 @@ def view_image(
     crop: Optional `[x0, y0, x1, y1]` fractions of the image to enlarge.
     page: PDF page number from 1 (PDF files only).
 
-  Returns:
-    MCP content: the model's answer (plus the image when VISION_NATIVE_IMAGE=1),
-    or a text explanation of why the file cannot be viewed.
+  Raises on failure so the MCP dispatcher can return a tool error.
   """
   if not str(path or "").strip():
-    return text("error: path is required")
+    raise ValueError("path is required")
   path = resolve(path)
   box = valid_crop(crop) if crop not in (None, [], "") else None
   if crop not in (None, [], "") and box is None:
-    return text(
-        "error: crop must be [x0, y0, x1, y1] as fractions 0-1 with x0<x1,"
-        " y0<y1"
-    )
-  data = read_bytes(path)
-  label = path
-  if data.startswith(b"%PDF-"):
-    data, label = render_pdf_page(path, page or 1)
-    if data is None:
-      return text(f"error: {label}")
+    raise ValueError("crop must be [x0, y0, x1, y1] as fractions 0-1 with x0<x1, y0<y1")
+  if page is not None and (type(page) is not int or page < 1):
+    raise ValueError("page must be an integer starting at 1")
+  data, label = prepare_image(path, box, page)
   mime = detect_mime(data)
-  if mime is None:
-    kind = "binary" if b"\x00" in data[:8192] else "text"
-    return text(
-        f"error: {path} is not a png/jpeg/gif/webp image or PDF ({kind} file,"
-        f" {len(data)} bytes); read it with shell or read_file instead"
-    )
-  notes = []
-  if box is not None or len(data) > MAX_IMAGE:
-    data, note = reshape(path, data, box)
-    mime = detect_mime(data) or mime
-    if note:
-      notes.append(note)
-  if len(data) > MAX_IMAGE:
-    return text(
-        f"error: {path} is a {len(data)}-byte image, over the"
-        f" {MAX_IMAGE >> 20} MB limit, and could not be downscaled"
-        f" ({'; '.join(notes) or 'no PIL'}); shrink it with shell first"
-    )
+  if mime is None or len(data) > MAX_IMAGE:
+    raise ValueError(f"{path}: unsupported image or over the {MAX_IMAGE}-byte limit")
   prompt = str(question or "").strip() or DEFAULT_QUESTION
-  header = f"[{label}: {mime}, {len(data)} bytes"
-  header += f"; {'; '.join(notes)}]" if notes else "]"
-  try:
-    answer = ask_model(data, mime, prompt)
-  except Exception as exc:  # pylint: disable=broad-exception-caught
-    return text(
-        f"{header}\nerror: the vision model call failed ({exc}); inspect the"
-        " image with Python (PIL/numpy) or try again"
-    )
+  header = f"[{label}: {mime}, {len(data)} bytes]"
+  answer = ask_model(data, mime, prompt)
   if len(answer) > MAX_REPLY:
     answer = answer[:MAX_REPLY] + "\n[... reply cut ...]"
   blocks = text(f"{header}\n{answer}")
