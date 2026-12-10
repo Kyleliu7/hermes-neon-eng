@@ -1509,7 +1509,7 @@ class VisionWiringTest(unittest.TestCase):
 
   def test_vision_server_is_configured_without_the_key(self):
     cfg = serve.hermes_config(session([{"name": "tools"}]), Relay())
-    entry = cfg["mcp_servers"]["vision"]
+    entry = cfg["mcp_servers"]["viewer"]
     self.assertTrue(entry["args"][0].endswith("vision_mcp.py"))
     self.assertEqual(entry["env"]["VISION_BASE_URL"], "http://gateway.test/v1")
     self.assertEqual(entry["env"]["TASK_WORKDIR"], "/app")
@@ -1518,13 +1518,19 @@ class VisionWiringTest(unittest.TestCase):
     self.assertIn("tools", cfg["mcp_servers"])
     self.assertNotIn('"k"', json.dumps(cfg))
     self.assertIn("vision", serve.DISABLED_TOOLSETS)  # hermes's host-side toolset stays off
+    # a server named like a disabled toolset would be stripped with it
+    self.assertNotIn(serve.VISION_SERVER, serve.DISABLED_TOOLSETS)
+    self.assertNotIn("vision", cfg["mcp_servers"])
+    self.assertEqual(serve.VISION_TOOL, "mcp__viewer__view_image")
+    # tool_search would hide the MCP tool behind tool_call
+    self.assertEqual(cfg["tools"], {"tool_search": {"enabled": "off"}})
 
   def test_vision_can_be_disabled_and_never_shadows_a_task_server(self):
     with mock.patch.dict(os.environ, ENABLE_VISION_MCP="0"):
-      self.assertNotIn("vision", serve.hermes_config(session(), Relay())["mcp_servers"])
-    cfg = serve.hermes_config(session([{"name": "vision"}]), Relay())
-    self.assertEqual(cfg["mcp_servers"]["vision"]["url"], "http://127.0.0.1:1/mcp/vision")
-    self.assertIn("vision_", cfg["mcp_servers"])
+      self.assertNotIn("viewer", serve.hermes_config(session(), Relay())["mcp_servers"])
+    cfg = serve.hermes_config(session([{"name": "viewer"}]), Relay())
+    self.assertEqual(cfg["mcp_servers"]["viewer"]["url"], "http://127.0.0.1:1/mcp/viewer")
+    self.assertIn("viewer_", cfg["mcp_servers"])
 
   def test_stage_turn_caps(self):
     self.assertEqual((serve.max_turns("worker"), serve.max_turns("verifier"),
@@ -1792,6 +1798,7 @@ class PromptsV12Test(unittest.TestCase):
     for role in ("worker", "verifier", "judge"):
       text = self.roles()[role]
       self.assertIn("view_image", text, role)
+      self.assertIn(f"`{serve.VISION_TOOL}`", text, role)
       self.assertIn("extract text first", text, role)
       self.assertIn("only for drawings or pages with unresolved dimensions", text, role)
       self.assertIn("coordinates, layouts, or visual notes", text, role)

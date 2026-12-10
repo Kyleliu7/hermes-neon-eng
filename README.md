@@ -73,7 +73,7 @@ handled by `taskbridge.py`.
 - **Vision (`view_image`):** Hermes v0.22.2 cannot show a model pixels returned by a tool (an MCP
   `ImageContent` block becomes a `MEDIA:` text tag, Chat Completions tool results are text only, and its
   `vision` toolset reads host files, so that toolset stays off). `vision_mcp.py` is a stdlib stdio MCP
-  server wired into Hermes's `mcp_servers` (name `vision`; tool `mcp_vision_view_image`). It reads
+  server wired into Hermes's `mcp_servers` (server `viewer`, not `vision`, which would be stripped with Hermes's disabled `vision` toolset; tool `mcp__viewer__view_image`, with `tools.tool_search.enabled: off` so it is a direct tool). It reads
   small images through the relay. It renders PDF pages and crops or downsizes images in the task
   container before transferring a PNG of at most 2 MB. It sends the image to the declared `MODEL_NAME`
   with a 240-second HTTP read timeout and reports gateway failures as MCP tool errors. The key comes

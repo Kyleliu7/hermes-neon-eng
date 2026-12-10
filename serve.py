@@ -118,8 +118,12 @@ TIMEOUT_ENV = {
 DELEGATE_MAX_ITERATIONS = 50
 # `view_image` (vision_mcp.py) is served as an MCP tool; hermes's own `vision`
 # toolset reads files on the host, not in the task container, so it stays off.
+# The MCP server must NOT be named `vision`: hermes aliases a server to the
+# built-in toolset of the same name, so `agent.disabled_toolsets: [vision]`
+# would strip its tools too. Hermes names the tool `mcp__<server>__<tool>`.
 VISION_ENV = "ENABLE_VISION_MCP"
-VISION_SERVER = "vision"
+VISION_SERVER = "viewer"
+VISION_TOOL = f"mcp__{VISION_SERVER}__view_image"
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
 # Toolsets switched off: they need the internet, a display or a person, keep
 # state between runs, or are not needed for one task in a container.
@@ -282,6 +286,8 @@ def hermes_config(
           "vision": {"timeout": AUX_TIMEOUT_SEC},
       },
       "curator": {"enabled": False},
+      # MCP tools are otherwise hidden behind tool_search/tool_describe/tool_call
+      "tools": {"tool_search": {"enabled": "off"}},
       "security": {"allow_lazy_installs": False},
       "updates": {"check": False},
       "plugins": {"enabled": ["task_env"]},

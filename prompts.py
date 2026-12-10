@@ -85,7 +85,7 @@ has an explicit, traceable register row (zero unregistered constraints, zero
 fabricated rows)."""
 
 VISION_NOTE = """Drawings and images: extract text first. Use `view_image` (MCP tool
-`mcp_vision_view_image`) only for drawings or pages with unresolved dimensions,
+`mcp__viewer__view_image`) only for drawings or pages with unresolved dimensions,
 coordinates, layouts, or visual notes. Pass the path, a specific question, a
 page number for PDFs, and optional crop fractions [x0, y0, x1, y1] for small
 print. Cross-check dimensions against the text and tables."""
