@@ -117,6 +117,27 @@ class SeamTest(unittest.TestCase):
     for word in ("/tmp/spec_suite.py", "HARD", "NaN", "Phase 3", "Phase 4"):
       self.assertIn(word, out)
 
+  def test_v14_drawing_legibility_and_network_anchors(self):
+    for prompt in (prompts.build_instruction("do it", 900),
+                   prompts.verifier_instruction("do it", "")):
+      text = " ".join(prompt.split())
+      self.assertIn("re-call `mcp__viewer__view_image` with a tight `crop=[x0,y0,x1,y1]`", text)
+      self.assertIn("until every critical detail is fully legible", text)
+      self.assertIn("Never guess, approximate or hedge", text)
+      self.assertIn("verify programmatically", text)
+      self.assertIn("connects to its declared boundary/service-entry anchor and reaches all zones or units", text)
+
+  def test_v14_solver_infeasibility_triggers_model_audit(self):
+    worker = prompts.build_instruction("do it", 900)
+    phase_two, phase_three = worker.split("Phase 2", 1)[1].split("Phase 3", 1)
+    self.assertIn("Apply the Phase 2 infeasibility rule", phase_three)
+    for prompt in (phase_two, prompts.verifier_instruction("do it", "")):
+      text = " ".join(prompt.split())
+      self.assertIn("no feasible solution or finds only solutions far above the cost or budget bound", text)
+      self.assertIn("treat it as a bug in your engineering model", text)
+      self.assertIn("raw source documents until feasibility is achieved", text)
+      self.assertIn("Never accept an infeasible fallback", text)
+
   def test_checks_never_empty_and_never_raise(self):
     self.assertEqual(checks.final_answer(" ok \n", "x"), ("ok", []))
     self.assertEqual(checks.final_answer("", "fallback")[0], "fallback")

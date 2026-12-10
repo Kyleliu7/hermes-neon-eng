@@ -92,6 +92,9 @@ VISION_NOTE = """Use `mcp__viewer__view_image` to visually inspect engineering d
 sheets, title blocks, revision clouds, redline bubbles and schematics even when
 PDF text is extractable. `pdftotext` misses clouds, redlines, callouts and spatial
 layout. Give the file path, PDF page, specific question and crop as needed.
+For illegible coordinates, labels, callouts or boundary/service-entry locations,
+re-call `mcp__viewer__view_image` with a tight `crop=[x0,y0,x1,y1]` until every
+critical detail is fully legible. Never guess, approximate or hedge these details.
 For 3D or spatial layouts, anchor the coordinate origin, axes and scale against
 at least two independent sheets or drawings before generating geometry. Use
 PIL or numpy to verify coordinates when helpful."""
@@ -101,7 +104,10 @@ enclosures or decorative fixtures the spec does not ask for). Treat flush
 touching (0 mm gap) as a clash for clearance-governed routing or separation
 checks, unless the task explicitly requires mating, bearing, or structural
 contact. Keep positive clearance margins (>= 5% or >= 50 mm where geometry
-allows) and apply the same clearance checks to optional or diagnostic elements."""
+allows) and apply the same clearance checks to optional or diagnostic elements.
+For routing, network or layout tasks, verify programmatically that each required
+network or service connects to its declared boundary/service-entry anchor and
+reaches all zones or units it must serve."""
 
 SPATIAL_RULES = f"""3D / geometry discipline. Build a runnable end-to-end skeleton early (generator,
 saved artifact, independent reader, `/tmp/spec_suite.py`) before deep extraction,
@@ -131,6 +137,12 @@ FINAL_REPLY = """Make the final assistant message self-contained. Include final 
 any holds with release conditions, key verified numbers and margins, exact
 deliverable paths and exact source citations for the governing evidence."""
 
+INFEASIBILITY_RULE = """If a sizing or optimization solver reports no feasible solution or finds only
+solutions far above the cost or budget bound, treat it as a bug in your engineering
+model. Re-audit governing equations, units, load combinations and factors,
+boundary and support conditions, and catalog or section tables directly against
+raw source documents until feasibility is achieved. Never accept an infeasible fallback."""
+
 ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
 
 Phase 1 - Authority and spec-as-code. Read every input file that could matter
@@ -149,12 +161,14 @@ any stated cost/objective bound. Print one PASS/FAIL line per check and a final
 Phase 2 - Feasible first. Solve in Python (numpy, scipy, pandas; explicit
 units, no mental arithmetic). Include the model and sizing checks below in the
 suite.
+{INFEASIBILITY_RULE}
 {ARTIFACT_ROUND_TRIP}
 {SPATIAL_RULES}
 Save a deliverable, then run `/tmp/spec_suite.py` until ALL hard constraints
 pass in ALL scenarios (0 FAIL).
 
 Phase 3 - Pareto parametric optimization (O').
+Apply the Phase 2 infeasibility rule to optimization results.
 {OPTIMIZATION}
 
 Phase 4 - Assemble and audit. Build the deliverables at their exact required
@@ -243,6 +257,8 @@ summary and do not modify any deliverable.
    - If required, reconcile register rows against the independent assertions.
 {REGISTER_CHECKS}
 {SPATIAL_CHECKS}
+{INFEASIBILITY_RULE}
+Report any required model corrections and keep the verdict at FAIL until verified feasible.
 {_OPTIMIZATION_GUARDS.format(audit_path="/tmp/verify_audit.py")}
 {GEOMETRY_AND_AUDIT}
 {SCOPE_STATEMENTS}
