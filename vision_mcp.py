@@ -4,16 +4,18 @@ Hermes v0.22.2 cannot show a model pixels returned by a tool: it turns an MCP
 `ImageContent` block into a `MEDIA:<path>` text tag, Chat Completions tool
 results are text only, and its own `vision_analyze` reads files on the host, not
 in the task container. So `view_image` reads the image through the local relay
-(`TASK_RELAY_URL`), after preparing PDFs and large or cropped images inside the container, asks the multimodal model through the
+(`TASK_RELAY_URL`), preparing PDFs and large or cropped images inside the task
+container where possible, asks the multimodal model through the
 gateway's Chat Completions endpoint, and returns that model's text answer. With
 `VISION_NATIVE_IMAGE=1` the image block is returned too, for clients that render
-it. Standard library only; every failure comes back as tool text, never a crash.
+it. Serve-side Pillow handles image preparation when task-side Pillow is absent.
 """
 
 from __future__ import annotations
 
 import base64
 from concurrent import futures
+import io
 import json
 import os
 import posixpath
@@ -156,7 +158,6 @@ def valid_crop(crop: Any) -> list[float] | None:
 # Runs against the original file in the task container before any relay read.
 PREPARE_SCRIPT = r'''
 import json, os, shutil, subprocess, sys
-from PIL import Image
 
 src, dst, box, page, maxdim, maxbytes, dpi = json.loads(sys.argv[1])
 with open(src, "rb") as fh:
@@ -174,6 +175,11 @@ if pdf or page is not None or src.lower().endswith(".pdf"):
         raise ValueError("PDF page is out of range")
       doc[page - 1].get_pixmap(dpi=dpi).save(dst + "-page.png")
   src = dst + "-page.png"
+try:
+  from PIL import Image
+except ImportError:
+  print("fallback", page or 0)
+  sys.exit(0)
 im = Image.open(src)
 if not page and not box and max(im.size) <= maxdim and os.path.getsize(src) <= maxbytes:
   print("original")
@@ -199,6 +205,32 @@ else:
 '''
 
 
+def prepare_on_serve(data: bytes, box: list[float] | None) -> bytes:
+  """Crops and resizes a relayed image to a PNG within the model's byte limit."""
+  from PIL import Image
+
+  with Image.open(io.BytesIO(data)) as source:
+    im = source
+    if box:
+      w, h = im.size
+      left, top = int(box[0] * w), int(box[1] * h)
+      im = im.crop((left, top, max(int(box[2] * w), left + 1),
+                    max(int(box[3] * h), top + 1)))
+    if im.mode not in ("RGB", "RGBA", "L"):
+      im = im.convert("RGB")
+    w, h = im.size
+    scale = min(MAX_DIM / max(w, h), 4.0 if box else 1.0)
+    if scale != 1:
+      im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    while True:
+      with io.BytesIO() as output:
+        im.save(output, "PNG")
+        if output.tell() <= MAX_IMAGE:
+          return output.getvalue()
+      w, h = im.size
+      im = im.resize((max(1, w * 3 // 4), max(1, h * 3 // 4)), Image.LANCZOS)
+
+
 def prepare_image(
     path: str, box: list[float] | None, page: int | None
 ) -> tuple[bytes, str]:
@@ -216,11 +248,14 @@ def prepare_image(
     if decision == "original":
       return read_bytes(path), path
     kind, _, number = decision.partition(" ")
-    if kind != "prepared" or not number.isdecimal():
+    if kind not in ("prepared", "fallback") or not number.isdecimal():
       raise ValueError(f"could not prepare {path}: missing transfer decision")
     label = f"{path} page {number}" if number != "0" else path
     if box:
       label += " (cropped)"
+    if kind == "fallback":
+      source = f"{stem}-page.png" if number != "0" else path
+      return prepare_on_serve(read_bytes(source), box), label
     data = read_bytes(f"{stem}.png")
     if detect_mime(data) != "image/png":
       raise ValueError("container did not produce a PNG")

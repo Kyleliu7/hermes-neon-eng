@@ -1521,6 +1521,68 @@ class VisionToolTest(unittest.TestCase):
 
 class VisionPreparationTest(unittest.TestCase):
 
+  def test_missing_task_pillow_falls_back_for_raw_image_and_pdf_page(self):
+    from PIL import Image
+
+    raw = io.BytesIO()
+    with Image.new("RGB", (1000, 800), "red") as image:
+      image.paste((0, 0, 255), (500, 0, 1000, 800))
+      image.save(raw, "PNG")
+    raw_b64 = base64.b64encode(raw.getvalue()).decode()
+    original_import = __import__
+
+    def import_on_task(name, *args, **kwargs):
+      if name == "PIL":
+        raise ModuleNotFoundError("No module named 'PIL'", name="PIL")
+      return original_import(name, *args, **kwargs)
+
+    stem = "/tmp/.vi-test-fallback"
+    for source, page in (("/app/drawing.png", None), ("/app/drawing.pdf", 3)):
+      with self.subTest(source=source):
+        read_path = stem + "-page.png" if page else source
+        routes = []
+
+        def relay(route, **fields):
+          routes.append(route)
+          if route == "read_file":
+            self.assertEqual(fields["path"], read_path)
+            return {"ok": True, "content_b64": raw_b64}
+          command = shlex.split(fields["command"])
+          if command[0] == "rm":
+            self.assertEqual(command, ["rm", "-f", stem + ".png", stem + "-page.png"])
+            return {"exit_code": 0}
+          self.assertEqual(command[:3], ["python3", "-c", vision_mcp.PREPARE_SCRIPT])
+          output = io.StringIO()
+          header = b"%PDF-" if page else b"\x89PNG\r"
+          with (mock.patch("builtins.open", mock.mock_open(read_data=header)),
+                mock.patch("builtins.__import__", side_effect=import_on_task),
+                mock.patch("sys.argv", command[2:]),
+                mock.patch("sys.stdout", output),
+                mock.patch("shutil.which", return_value="/usr/bin/pdftoppm"),
+                mock.patch("subprocess.run") as render,
+                self.assertRaises(SystemExit) as exit_info):
+            exec(command[2], {})
+          self.assertEqual(exit_info.exception.code, 0)
+          if page:
+            render.assert_called_once_with(
+                ["pdftoppm", "-f", "3", "-l", "3", "-r", "150", "-png",
+                 "-singlefile", source, stem + "-page"], check=True)
+          else:
+            render.assert_not_called()
+          return {"exit_code": 0, "output": output.getvalue()}
+
+        with (mock.patch.object(vision_mcp.uuid, "uuid4",
+                                return_value=types.SimpleNamespace(hex="test-fallback")),
+              mock.patch.object(vision_mcp, "relay", side_effect=relay)):
+          data, label = vision_mcp.prepare_image(source, [0.5, 0, 1, 1], page)
+        self.assertEqual(routes, ["exec", "read_file", "exec"])
+        self.assertEqual(label, source + (" page 3" if page else "") + " (cropped)")
+        self.assertLessEqual(len(data), vision_mcp.MAX_IMAGE)
+        with Image.open(io.BytesIO(data)) as image:
+          self.assertEqual(image.format, "PNG")
+          self.assertEqual(image.size, (1500, 2400))
+          self.assertEqual(image.getpixel((0, 0)), (0, 0, 255))
+
   def test_container_prepares_before_any_read_file(self):
     for source, page, printed_page in (("/app/large.pdf", None, 1),
                                        ("/app/drawing.dat", 3, 3),
@@ -1579,9 +1641,15 @@ class VisionPreparationTest(unittest.TestCase):
 
 class VisionWiringTest(unittest.TestCase):
 
+  def test_serve_install_adds_pillow_to_viewer_python(self):
+    manifest = (ROOT / "submission.yaml").read_text(encoding="utf-8")
+    self.assertIn("uv pip install --python /opt/harness/venv/bin/python pillow", manifest)
+    self.assertIn("serve: /opt/harness/venv/bin/python ", manifest)
+
   def test_vision_server_is_configured_without_the_key(self):
     cfg = serve.hermes_config(session([{"name": "tools"}]), Relay())
     entry = cfg["mcp_servers"]["viewer"]
+    self.assertEqual(entry["command"], sys.executable)
     self.assertTrue(entry["args"][0].endswith("vision_mcp.py"))
     self.assertEqual(entry["env"]["VISION_BASE_URL"], "http://gateway.test/v1")
     self.assertEqual(entry["env"]["TASK_WORKDIR"], "/app")
