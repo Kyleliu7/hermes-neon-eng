@@ -374,11 +374,34 @@ class ServeFlowTest(unittest.TestCase):
     if getattr(self, "texts", None):
       line = json.dumps({"type": "result", "text": self.texts.pop(0)})
       await on_line(line.encode())
-    return types.SimpleNamespace(code=code, stderr="", stopped=False)
+    return types.SimpleNamespace(
+        code=code, stderr=getattr(self, "stderr", ""), stopped=False)
 
   def chat(self, session=None):
     with tempfile.TemporaryDirectory() as d:
       return asyncio.run(serve.chat(session or FakeSession(), Relay(), pathlib.Path(d), "q"))
+
+  def test_nonzero_exit_logs_stderr_and_provider_error(self):
+    self.codes = [(1, 0)]
+    self.texts = ["Provider said: HTTP 400: function parameters schema is invalid"]
+    self.stderr = "Traceback: boom" + chr(10) + "session_id: s1"
+    session = FakeSession()
+    self.chat(session)
+    log = chr(10).join(session.logs)
+    self.assertIn("hermes exited 1", log)
+    self.assertIn("Traceback: boom", log)
+    self.assertIn("HTTP 400: function parameters schema is invalid", log)
+
+  def test_failure_log_is_bounded_and_skips_clean_exit(self):
+    self.codes = [(1, 0), (1, 0)]  # a zero-event crash is retried once
+    self.stderr = "x" * 9000
+    session = FakeSession()
+    self.chat(session)
+    self.assertTrue(all(len(t) < 2200 for t in session.logs if "stderr tail" in t))
+    self.codes, self.stderr = [(0, 1)], "warn"
+    clean = FakeSession()
+    self.chat(clean)
+    self.assertFalse([t for t in clean.logs if "hermes exited" in t])
 
   def test_zero_request_crash_retries_once(self):
     self.codes = [(1, 0), (0, 3)]

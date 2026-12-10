@@ -421,6 +421,36 @@ def failure_reason(done: taskbridge.Finished, events: Events) -> str:
   return clip(text, 200) or f"exit code {done.code}, no final answer"
 
 
+FAILURE_LOG_CHARS = 2000
+
+
+async def log_failure(
+    session: taskbridge.Session, done: taskbridge.Finished, events: Events
+) -> None:
+  """Logs why `hermes chat` exited non-zero, so a crash is never silent.
+
+  Hermes reports a provider error (HTTP 400 and the like) in the stream-json
+  `result` text, not on stderr, which then holds only the session id. Both
+  tails are logged, each up to FAILURE_LOG_CHARS characters.
+  """
+  if done.code == 0 or done.stopped:
+    return
+  stderr = (done.stderr or "").strip()
+  error = events.result.get("error")
+  output = chr(10).join(
+      str(t).strip()
+      for t in (events.raw_answer or events.streamed, error)
+      if t and str(t).strip()
+  )
+  await session.log(
+      f"hermes exited {done.code} ({events.count} events); "
+      f"stderr tail: {stderr[-FAILURE_LOG_CHARS:] or '(empty)'}"
+  )
+  await session.log(
+      "hermes output tail: " + (output[-FAILURE_LOG_CHARS:] or "(none)")
+  )
+
+
 def rate_limited(done: taskbridge.Finished, events: Events) -> bool:
   """Tells whether a turn failed on a transient rate limit or overload."""
   text = events.raw_answer or events.streamed
@@ -514,6 +544,7 @@ async def chat(
         log_prefix="hermes: ",
     )
     await report_usage(session, events)
+    await log_failure(session, done, events)
     if checks.is_error_message(events.raw_answer or events.streamed):
       session.final_message = before
     if session.cancelled.is_set():
