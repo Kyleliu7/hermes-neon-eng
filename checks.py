@@ -449,11 +449,21 @@ def is_transient_error(text: str) -> bool:
 _VERDICT = re.compile(r"VERDICT\s*:\s*\**\s*(PASS|FAIL)\b", re.I)
 
 
+_FAILURE_LINE = re.compile(
+    r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?[*_]{0,2}"
+    r"(?:FAIL[*_]{0,2}\s*:|\[FAIL\]|HARD_FAIL\b|"
+    r"CHECK\b(?P<check>.*?)\bFAIL\b(?=[*_]*(?:\s*[:.!-]|\s*$)))",
+    re.I,
+)
+_NEGATED_FAILURE = re.compile(r"\b(?:0|no|without)\s+[*_]*$", re.I)
+
+
 def parse_verdict(text: str, default: str = "PASS") -> tuple[str, str]:
   """Parses the last `VERDICT: PASS|FAIL` line of a peer review.
 
   Returns:
     `(verdict, details)` where details is the text after the verdict line.
+    An explicit PASS with a standalone defect line returns FAIL and those lines.
     Without any verdict line the verdict is `default`.
   """
   matches = list(_VERDICT.finditer(text or ""))
@@ -461,4 +471,11 @@ def parse_verdict(text: str, default: str = "PASS") -> tuple[str, str]:
     return default, ""
   if matches[-1].group(1).upper() == "FAIL":
     return "FAIL", text[matches[-1].end():].strip()
+  defects = []
+  for line in text.splitlines():
+    defect = _FAILURE_LINE.match(line)
+    if defect and not _NEGATED_FAILURE.search(defect.group("check") or ""):
+      defects.append(line.strip())
+  if defects:
+    return "FAIL", "\n".join(defects)
   return "PASS", ""

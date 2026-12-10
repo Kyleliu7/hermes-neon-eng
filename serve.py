@@ -45,7 +45,7 @@ HERMES = "/opt/harness/venv/bin/hermes"
 # thousands of calls. Each is overridable through its environment variable.
 TURN_CAPS = {
     "worker": ("MAX_TURNS_WORKER", 220),
-    "verifier": ("MAX_TURNS_VERIFIER", 30),
+    "verifier": ("MAX_TURNS_VERIFIER", 50),
     "repair": ("MAX_TURNS_REPAIR", 120),
 }
 # hermes is told to wrap up this long before the limit

@@ -9,14 +9,16 @@ Keep the notes short, because they are read on every full task.
 # Tasks with at least this many seconds are full engineering tasks.
 FULL_TASK_SEC = 900
 
-OPTIMIZATION_GUARDS = """Keep a 1–2% safety margin inside tight hard inequality caps whenever feasible.
+_OPTIMIZATION_GUARDS = """Keep a 1–2% safety margin inside tight hard inequality caps whenever feasible.
 Only if the buffered optimum misses a stated cost, savings or objective bound,
 tighten the margin to 0.25–0.5% after verifying the exact formulas at full
-precision against `/tmp/spec_suite.py`.
+precision against `{audit_path}`.
 Flag any sign change in a recomputed margin immediately. For discrete catalogs,
 equipment lineups, sizing tables or other combinatorial choices, exhaustively
 enumerate the full feasible combination space whenever tractable (<= 10^6 states),
 or solve globally via MILP, branch-and-bound or dynamic programming."""
+
+OPTIMIZATION_GUARDS = _OPTIMIZATION_GUARDS.format(audit_path="/tmp/spec_suite.py")
 
 OPTIMIZATION = f"""After G = 1 feasibility (all hard assertions passing), write and run a fresh
 `/tmp/optimize.py` in Python. Break down total cost or the primary objective by
@@ -29,13 +31,15 @@ solve, continue until any stated cost/objective bound is met or no further feasi
 exists within the supported search space. Track the objective bound separately
 if the initial feasible design misses it. Verify the final bound and report any shortfall."""
 
-ARTIFACT_ROUND_TRIP = """For any spatial, 3D, CAD, BIM, IFC, DXF or script-generated artifact, first
+GEOMETRY_FIXTURE = """For any spatial, 3D, CAD, BIM, IFC, DXF or script-generated artifact, first
 round-trip a one-object fixture at known nonzero (X, Y, Z) with known dimensions.
 Reopen the saved fixture with an independent geometry reader (e.g.
 ifcopenshell.geom.create_shape or ezdxf). Assert tessellation succeeds and
-world-space coordinates and extents match intended values in target units within 1%.
-For every run of `/tmp/spec_suite.py`, `/tmp/judge_audit.py` or the independent
-review audit, re-execute any generator in a clean temp directory and reopen the
+world-space coordinates and extents match intended values in target units within 1%."""
+
+ARTIFACT_ROUND_TRIP = f"""{GEOMETRY_FIXTURE}
+For every run of `/tmp/spec_suite.py` or `/tmp/judge_audit.py`,
+re-execute any generator in a clean temp directory and reopen the
 final artifact on disk. Use file readback exclusively and resolve any numeric
 mismatch even if it appears to stem from an API convention."""
 
@@ -67,7 +71,7 @@ Do not substitute single-span or tributary shortcuts for irregular or
 multi-support geometry.
 For uplift, overturning, buoyancy or other opposing loads, check counteracting
 dead-load factors wherever applicable. Include eligible superimposed dead load
-and component self-weight in D. In `/tmp/spec_suite.py`, print the gross demand,
+and component self-weight in D. In your audit script, print the gross demand,
 D_superimposed, D_self_weight, factor*D_total and net demand in consistent units.
 Apply each term once with the correct sign.
 For every component, compute dimensionless DCR = demand / capacity for every
@@ -84,32 +88,38 @@ hard constraint, scenario/load case, geometric exclusion and code/contract rule
 has an explicit, traceable register row (zero unregistered constraints, zero
 fabricated rows)."""
 
-VISION_NOTE = """Drawings and images: extract text first. Use `view_image` (MCP tool
-`mcp__viewer__view_image`) only for drawings or pages with unresolved dimensions,
-coordinates, layouts, or visual notes. Pass the path, a specific question, a
-page number for PDFs, and optional crop fractions [x0, y0, x1, y1] for small
-print. Cross-check dimensions against the text and tables."""
+VISION_NOTE = """Use `mcp__viewer__view_image` to visually inspect engineering drawings, plan
+sheets, title blocks, revision clouds, redline bubbles and schematics even when
+PDF text is extractable. `pdftotext` misses clouds, redlines, callouts and spatial
+layout. Give the file path, PDF page, specific question and crop as needed.
+For 3D or spatial layouts, anchor the coordinate origin, axes and scale against
+at least two independent sheets or drawings before generating geometry. Use
+PIL or numpy to verify coordinates when helpful."""
 
-SPATIAL_RULES = """3D / geometry discipline. Build a runnable end-to-end skeleton early (generator,
-saved artifact, independent reader, `/tmp/spec_suite.py`) before deep extraction,
-then refine it. Never invent unrequested background geometry (extra walls,
+SPATIAL_CHECKS = """Never invent unrequested background geometry (extra walls,
 enclosures or decorative fixtures the spec does not ask for). Treat flush
 touching (0 mm gap) as a clash for clearance-governed routing or separation
 checks, unless the task explicitly requires mating, bearing, or structural
 contact. Keep positive clearance margins (>= 5% or >= 50 mm where geometry
-allows) and apply the same clearance checks to optional or diagnostic elements.
+allows) and apply the same clearance checks to optional or diagnostic elements."""
+
+SPATIAL_RULES = f"""3D / geometry discipline. Build a runnable end-to-end skeleton early (generator,
+saved artifact, independent reader, `/tmp/spec_suite.py`) before deep extraction,
+then refine it. {SPATIAL_CHECKS}
 Re-derive every anchor, entry and datum coordinate directly from the source
 drawings and specs, and write `/tmp/spec_suite.py` BEFORE finalizing the design."""
 
-REGISTER_RULES = """Registers and tables. Generate any requirements or compliance register directly
-from the `/tmp/spec_suite.py` assertions: one atomic row per constraint (never
-several limits in one row), using the clause's exact stated numbers and the
-task's own wording for scope and applies-to fields. Validate every CSV/table
-cell against its schema: ID, view and code columns hold bare atomic identifiers
-only, never narrative text appended. For review or audit tasks, test every
+REGISTER_CHECKS = """Check for one atomic row per constraint, using the clause's
+exact numbers and the task's wording for scope and applies-to fields. Validate
+every CSV/table cell against its schema: ID, view and code columns hold bare
+atomic identifiers with no appended narrative. For review or audit tasks, test every
 independent invalidation ground separately: timing/dates, reviewer
 credentials/registration, revision or superseded status, prior closure and
 missing metadata."""
+
+REGISTER_RULES = f"""Registers and tables. Generate any requirements or compliance register directly
+from the `/tmp/spec_suite.py` assertions.
+{REGISTER_CHECKS}"""
 
 SCOPE_STATEMENTS = """In engineering memos and reviews, explicitly state applicable boundary/negative conclusions: unaffected items/ratings,
 records/IDs absent from project files, data not used, and who solely holds approval/certification authority."""
@@ -212,27 +222,36 @@ summary and do not modify any deliverable.
    Map (if given) for superseded revisions and missed requirements, edge-case
    scenarios or load cases.
 {FORENSIC_AUDIT}
-2. Open the actual saved deliverables in /output and the working directory.
-{ARTIFACT_ROUND_TRIP}
-3. Read the worker's `/tmp/spec_suite.py` (if it exists) and look for MISSING
-   constraints or scenarios, wrong formulas or units, loose margins and
-   over-cost or over-conservative designs.
-4. Write or extend your own `/tmp/verify_audit.py` (never in a deliverable
-   folder). Recompute the key numbers independently and test EVERY hard safety,
-   code and feasibility constraint across EVERY applicable scenario or load
-   case, plus any stated cost or objective bound.
-Check compliance with the following rules in scratch and report any gaps.
-{OPTIMIZATION_GUARDS}
+2. Open the final saved deliverable files in /output and the working directory.
+   Never use the worker's generator or `/tmp/spec_suite.py` as proof of correctness.
+   Byte-identical output can reproduce an error.
+   Visually inspect key referenced drawing sheets with your own crops and questions.
+{VISION_NOTE}
+{GEOMETRY_FIXTURE}
+3. Write and run a fresh independent `/tmp/verify_audit.py` from scratch in
+   scratch space. Read the raw sources (emails, specs, spreadsheets, drawings)
+   and final deliverable files directly. Derive expected results from source
+   requirements without importing or rerunning the worker's code. Check:
+   - Every hard constraint and gate across all applicable scenarios and load
+     cases, plus any stated cost or objective bound.
+   - Cross-file IDs, sheet and document ordering, revision counts and totals.
+   - Prose-vs-table numeric consistency for every cost, delay or schedule day,
+     penalty, count and elevation. Apply stated rules to the relevant items and
+     flag contradictions, including nonzero cost or delay reported as zero.
+   - Read final geometry from disk with an independent reader and verify
+     source datums, extents, exclusions and applicable clearances.
+   - If required, reconcile register rows against the independent assertions.
+{REGISTER_CHECKS}
+{SPATIAL_CHECKS}
+{_OPTIMIZATION_GUARDS.format(audit_path="/tmp/verify_audit.py")}
 {GEOMETRY_AND_AUDIT}
-{SPATIAL_RULES}
-{REGISTER_RULES}
 {SCOPE_STATEMENTS}
 {FINAL_CONSISTENCY}
-{VISION_NOTE}
-5. Report any HOLD / conditional hold and use `VERDICT: FAIL` while it remains.
-   End with a verdict line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
-   a concise numbered list of exact engineering defects, missed constraints,
-   failing scenarios and concrete optimization/repair actions.
+4. Report open HOLDs and use `VERDICT: FAIL` while any hold remains.
+   Any unresolved `FAIL` line from an independent check requires `VERDICT: FAIL`.
+   Never dismiss an unresolved failure as sound or minor. Give the exact
+   verdict line `VERDICT: PASS` or `VERDICT: FAIL`, then list concrete defects,
+   affected scenarios and repair actions.
 
 === ORIGINAL TASK ===
 {original_instruction}

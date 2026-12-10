@@ -481,6 +481,26 @@ class VerifierTest(ServeFlowTest):
     self.assertEqual(checks.parse_verdict("no verdict here"), ("PASS", ""))
     self.assertEqual(checks.parse_verdict(""), ("PASS", ""))
 
+  def test_parse_verdict_with_defects_and_failure_summaries(self):
+    for defect in ("FAIL: wrong total", "[FAIL] row C", "- FAIL: delay mismatch",
+                   "* FAIL: ID mismatch", "HARD_FAIL: missing revision", "CHECK totals FAIL",
+                   "- **FAIL**: inconsistent elevations"):
+      with self.subTest(defect=defect):
+        self.assertEqual(checks.parse_verdict(f"{defect}\nVERDICT: PASS"), ("FAIL", defect))
+        self.assertEqual(checks.parse_verdict(f"VERDICT: PASS\n{defect}"), ("FAIL", defect))
+    for summary in ("0 FAIL", "0 fails", "no FAILs", "no FAIL", "without FAIL",
+                    "CHECK totals: 0 FAIL", "CHECK revisions had no FAIL",
+                    "CHECK ordering completed without FAIL"):
+      with self.subTest(summary=summary):
+        self.assertEqual(checks.parse_verdict(f"{summary}\nVERDICT: PASS"), ("PASS", ""))
+
+  def test_contradictory_pass_triggers_repair(self):
+    answer = self.run_flow(
+        FakeSession(), ["worker", "[FAIL] inconsistent totals\nVERDICT: PASS", "fixed"])
+    self.assertEqual(len(self.runs), 3)
+    self.assertIn("[FAIL] inconsistent totals", self.runs[2])
+    self.assertEqual(answer, "fixed")
+
   def test_skips(self):
     self.run_flow(FakeSession(timeout=600), ["w"])
     self.assertEqual(len(self.runs), 1)
@@ -628,7 +648,7 @@ class PromptsV4Test(unittest.TestCase):
 
   def test_verifier_and_repair_wording(self):
     v = prompts.verifier_instruction("T", "S", "MAPTEXT")
-    for word in ("MAPTEXT", "/tmp/spec_suite.py", "/tmp/verify_audit.py", "MISSING", "VERDICT: PASS"):
+    for word in ("MAPTEXT", "/tmp/spec_suite.py", "/tmp/verify_audit.py", "from scratch", "VERDICT: PASS"):
       self.assertIn(word, v)
     r = prompts.repair_from_review_instruction("T", "REPORT", "MAPTEXT")
     for word in ("MAPTEXT", "REPORT", "/tmp/spec_suite.py", "FULL suite", "optimization"):
@@ -652,6 +672,8 @@ class PromptsV4Test(unittest.TestCase):
 
 class LoggingWiringTest(VerifierTest):
   test_parse_verdict = test_skips = test_pass_does_not_repair = None
+  test_parse_verdict_with_defects_and_failure_summaries = None
+  test_contradictory_pass_triggers_repair = None
   test_fail_triggers_one_repair_and_gate = test_fail_without_time_does_not_repair = None
 
   def setUp(self):
@@ -1247,16 +1269,22 @@ class JudgePromptTest(unittest.TestCase):
             "ifcopenshell.geom.create_shape or ezdxf",
             "Assert tessellation succeeds and world-space coordinates and extents",
             "match intended values in target units within 1%",
-            "For every run of `/tmp/spec_suite.py`, `/tmp/judge_audit.py`",
-            "re-execute any generator in a clean temp directory",
-            "reopen the final artifact on disk. Use file readback exclusively",
-            "resolve any numeric mismatch even if it appears to stem from an API convention",
             "1–2% safety margin inside tight hard inequality caps whenever feasible",
             "Flag any sign change in a recomputed margin immediately",
             "exhaustively enumerate the full feasible combination space whenever tractable (<= 10^6 states)",
             "solve globally via MILP, branch-and-bound or dynamic programming",
         ):
           self.assertIn(phrase, text)
+
+        if stage == "verifier":
+          self.assertIn("Read final geometry from disk with an independent reader", text)
+          self.assertNotIn("re-execute any generator", text)
+        else:
+          for phrase in ("For every run of `/tmp/spec_suite.py` or `/tmp/judge_audit.py`",
+                         "re-execute any generator in a clean temp directory",
+                         "reopen the final artifact on disk. Use file readback exclusively",
+                         "resolve any numeric mismatch even if it appears to stem from an API convention"):
+            self.assertIn(phrase, text)
 
   def test_forensic_audit_and_hold(self):
     verifier = prompts.verifier_instruction("task", "worker summary")
@@ -1268,7 +1296,7 @@ class JudgePromptTest(unittest.TestCase):
                      "enforce the HOLD", "never decline to hold",
                      "never approve while a hold remains"):
         self.assertIn(phrase, prompt)
-    self.assertIn("use `VERDICT: FAIL` while it remains", verifier)
+    self.assertIn("use `VERDICT: FAIL` while any hold remains", verifier)
 
   def test_geometry_and_register_audit(self):
     verifier = prompts.verifier_instruction("task", "worker summary")
@@ -1294,7 +1322,7 @@ class JudgePromptTest(unittest.TestCase):
         ),
         "opposing loads": (
             "counteracting dead-load factors", "eligible superimposed dead load",
-            "component self-weight in D", "`/tmp/spec_suite.py`, print the gross demand",
+            "component self-weight in D", "In your audit script, print the gross demand",
             "D_superimposed, D_self_weight, factor*D_total and net demand in consistent units",
             "Apply each term once with the correct sign",
         ),
@@ -1557,15 +1585,15 @@ class VisionWiringTest(unittest.TestCase):
 
   def test_stage_turn_caps(self):
     self.assertEqual((serve.max_turns("worker"), serve.max_turns("verifier"),
-                      serve.max_turns("repair")), (220, 30, 120))
+                      serve.max_turns("repair")), (220, 50, 120))
     with mock.patch.dict(os.environ, MAX_TURNS_WORKER="50", MAX_TURNS_VERIFIER="x"):
       self.assertEqual(serve.max_turns("worker"), 50)
-      self.assertEqual(serve.max_turns("verifier"), 30)
+      self.assertEqual(serve.max_turns("verifier"), 50)
     self.assertEqual(serve.hermes_config(session(), Relay())["agent"]["max_turns"], 220)
     self.assertEqual(serve.hermes_config(session(), Relay(), 30)["agent"]["max_turns"], 30)
 
   def test_prepare_home_writes_the_stage_cap(self):
-    for stage, cap in (("worker", 220), ("verifier", 30), ("repair", 120)):
+    for stage, cap in (("worker", 220), ("verifier", 50), ("repair", 120)):
       with tempfile.TemporaryDirectory() as d:
         home = pathlib.Path(d) / "h"
         serve.prepare_home(home, session(), Relay(), stage)
@@ -1822,26 +1850,40 @@ class PromptsV12Test(unittest.TestCase):
       text = self.roles()[role]
       self.assertIn("view_image", text, role)
       self.assertIn(f"`{serve.VISION_TOOL}`", text, role)
-      self.assertIn("extract text first", text, role)
-      self.assertIn("only for drawings or pages with unresolved dimensions", text, role)
-      self.assertIn("coordinates, layouts, or visual notes", text, role)
+      normalized = " ".join(text.split())
+      for phrase in ("visually inspect engineering drawings", "plan sheets", "title blocks",
+                     "revision clouds", "redline bubbles and schematics",
+                     "even when PDF text is extractable", "`pdftotext` misses",
+                     "coordinate origin, axes and scale", "at least two independent sheets or drawings",
+                     "before generating geometry", "PIL or numpy"):
+        self.assertIn(phrase, normalized, role)
     self.assertNotIn("view_image", prompts.build_instruction("t", 600))
+
+  def test_verifier_requires_independent_audit(self):
+    text = " ".join(self.roles()["verifier"].split())
+    for phrase in (
+        "Never use the worker's generator or `/tmp/spec_suite.py` as proof of correctness",
+        "fresh independent `/tmp/verify_audit.py` from scratch",
+        "raw sources (emails, specs, spreadsheets, drawings) and final deliverable files",
+        "Every hard constraint and gate", "Cross-file IDs, sheet and document ordering",
+        "revision counts and totals", "Prose-vs-table numeric consistency",
+        "every cost, delay or schedule day, penalty, count and elevation",
+        "nonzero cost or delay reported as zero", "your own crops and questions",
+        "Any unresolved `FAIL` line from an independent check requires `VERDICT: FAIL`",
+    ):
+      self.assertIn(phrase, text)
 
   def test_spatial_rules_reach_every_role(self):
     for role, text in self.roles().items():
-      for phrase in ("end-to-end skeleton", "unrequested background geometry",
-                     "flush\ntouching (0 mm gap) as a clash for clearance-governed", ">= 5% or >= 50 mm",
-                     "mating, bearing, or structural\ncontact",
-                     "BEFORE finalizing the design"):
-        self.assertIn(phrase, text, role)
-    self.assertIn("directly from the source\ndrawings", self.roles()["worker"])
+      self.assertIn(prompts.SPATIAL_CHECKS, text, role)
+      if role == "verifier":
+        self.assertNotIn("end-to-end skeleton", text)
+      else:
+        self.assertIn(prompts.SPATIAL_RULES, text, role)
 
   def test_register_rules_reach_every_role(self):
     for role, text in self.roles().items():
-      for phrase in ("one atomic row per constraint", "bare atomic identifiers",
-                     "timing/dates", "reviewer\ncredentials/registration",
-                     "superseded status", "prior closure", "missing metadata"):
-        self.assertIn(phrase, text, role)
+      self.assertIn(prompts.REGISTER_CHECKS, text, role)
 
   def test_explicit_scope_statements_reach_every_role(self):
     for role, text in self.roles().items():
