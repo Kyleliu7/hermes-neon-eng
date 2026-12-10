@@ -20,7 +20,7 @@ CHECKS: list[Check] = []
 GATE_PATH = "/tmp/_deliverable_gate.py"
 
 GATE_SCRIPT = r'''
-import io, json, os, re, sys, time, zipfile
+import ast, hashlib, io, json, os, re, sys, time, zipfile
 import importlib.util
 import math
 import statistics
@@ -30,6 +30,8 @@ SKIP = {"node_modules", "__pycache__", "site-packages"}
 NAMED = {"submission.zip", "model.ifc", "solution.py"}
 KNOWN = {".zip", ".xlsx", ".xlsm", ".docx", ".pdf", ".py", ".ifc"}
 MAX_FILES, MAX_BYTES = 300, 100 * 1024 * 1024
+STUB_MANIFEST = "/tmp/_stub_manifest.json"
+STUB_RAISES = {"NotImplementedError", "SystemExit"}
 IFC_MAX_PRODUCTS, IFC_FILE_SEC, IFC_TOTAL_SEC = 400, 20, 50
 XL_ERR = re.compile(r"<(?:v|t)[^>]*>\s*(#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!))\s*</(?:v|t)>")
 XL_NAN = re.compile(r"<(?:v|t)[^>]*>\s*([-+]?(?:nan|inf|infinity))\s*</(?:v|t)>", re.I)
@@ -97,6 +99,66 @@ def check(name, data, depth=0):
     if b"END-ISO-10303-21;" not in data[-4096:]:
       bad.append("lacks END-ISO-10303-21;")
   return bad
+
+
+def raise_name(node):
+  target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+  return getattr(target, "id", None)
+
+
+def only_stubs(data):
+  """True when every function is empty or raises NotImplementedError/SystemExit."""
+  try:
+    tree = ast.parse(data)
+  except Exception:
+    return False
+  found = []
+
+  def trivial(body, top):
+    for n in body:
+      if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+        continue
+      if isinstance(n, (ast.Pass, ast.Import, ast.ImportFrom)):
+        continue
+      if top and isinstance(n, (ast.Assign, ast.AnnAssign)):
+        continue
+      if isinstance(n, ast.Return) and (n.value is None or isinstance(n.value, ast.Constant)):
+        continue
+      if isinstance(n, ast.Raise) and n.exc is not None and raise_name(n) in STUB_RAISES:
+        found.append(n)
+        continue
+      if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):
+        func = n.value.func
+        if getattr(func, "id", getattr(func, "attr", None)) in ("exit", "_exit"):
+          found.append(n)
+          continue
+      if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not trivial(n.body, False):
+          return False
+        continue
+      if isinstance(n, ast.ClassDef):
+        if not trivial(n.body, True):
+          return False
+        continue
+      return False
+    return True
+
+  return trivial(tree.body, True) and bool(found)
+
+
+def stub_defects(p, data, shipped):
+  """Flags a code deliverable that is still the shipped stub or only raises."""
+  name = os.path.basename(p)
+  if name not in NAMED and not p.startswith("/output/"):
+    return []
+  if not name.lower().endswith(".py"):
+    return []
+  old = shipped.get(p)
+  if old and old[0] == hashlib.sha256(data).hexdigest() and old[1] == len(data):
+    return ["unchanged from the shipped stub (byte-identical): the code deliverable was never implemented"]
+  if only_stubs(data):
+    return ["contains only stubs that raise NotImplementedError/SystemExit: no real implementation"]
+  return []
 
 
 def bounds(points):
@@ -193,6 +255,11 @@ for root, recent in roots:
       if real not in seen and len(paths) < MAX_FILES:
         seen.add(real)
         paths.append(p)
+try:
+  with open(STUB_MANIFEST) as fh:
+    shipped = json.load(fh)
+except Exception:
+  shipped = {}
 defects, ifc_paths = [], []
 for p in paths:
   try:
@@ -200,7 +267,10 @@ for p in paths:
     if size > MAX_BYTES:
       continue
     with open(p, "rb") as fh:
-      msgs = check(p, fh.read())
+      raw = fh.read()
+    msgs = check(p, raw)
+    if p.lower().endswith(".py"):
+      msgs += stub_defects(p, raw, shipped)
     defects += [f"{p}: {m}" for m in msgs]
     if not msgs and p.lower().endswith(".ifc"):
       ifc_paths.append(p)
@@ -215,6 +285,52 @@ if ifc_paths and importlib.util.find_spec("ifcopenshell") is not None:
     defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC))]
 print(json.dumps({"checked": len(paths), "defects": defects}))
 '''
+
+
+STUB_PATH = "/tmp/_stub_snapshot.py"
+STUB_MANIFEST = "/tmp/_stub_manifest.json"
+
+# Run once at task start: hashes of the .py files the task shipped, so a code
+# deliverable left byte-identical to its stub can be flagged by the gate.
+STUB_SCRIPT = r'''
+import hashlib, json, os, sys
+
+manifest, workdir = sys.argv[1], sys.argv[2]
+SKIP = {"node_modules", "__pycache__", "site-packages"}
+if os.path.exists(manifest):
+  sys.exit(0)
+found, n = {}, 0
+for d, dirs, files in os.walk(workdir):
+  dirs[:] = [x for x in dirs if not x.startswith(".") and x not in SKIP]
+  for f in files:
+    p = os.path.join(d, f)
+    if f.lower().endswith(".py") and not f.startswith("."):
+      try:
+        if os.path.getsize(p) <= 512 * 1024 and n < 2000:
+          with open(p, "rb") as fh:
+            data = fh.read()
+          found[p] = [hashlib.sha256(data).hexdigest(), len(data)]
+          n += 1
+      except OSError:
+        pass
+with open(manifest, "w") as fh:
+  json.dump(found, fh)
+'''
+
+
+async def snapshot_stubs(session) -> bool:
+  """Records hashes of the shipped .py files; never raises. True when saved."""
+  workdir = getattr(session, "workdir", "") or ""
+  if workdir in ("", "/"):
+    return False
+  try:
+    await session.write_file(STUB_PATH, STUB_SCRIPT)
+    result = await session.exec(
+        f"python3 {STUB_PATH} {STUB_MANIFEST} {shlex.quote(workdir)}", 60
+    )
+    return int(result.get("exit_code", 1)) == 0
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
 
 
 def parse_gate_output(output: str) -> list[str]:

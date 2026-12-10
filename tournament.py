@@ -17,6 +17,8 @@ import shlex
 SCRIPT_PATH = "/tmp/_tournament.py"
 MANIFEST_PATH = "/tmp/_baseline_manifest.json"
 CAND_DIRS = {1: "/tmp/cand_1", 2: "/tmp/cand_2"}
+# pre-repair copy of the workspace files (see `checkpoint_workspace`)
+CHECKPOINT_DIR = "/tmp/_repair_checkpoint"
 
 TOURNEY_SCRIPT = r'''
 import json, os, shutil, sys
@@ -138,6 +140,54 @@ elif cmd == "archive":
       pass
   print(json.dumps({"ok": True, "files": len(saved)}))
 
+elif cmd == "save":
+  # non-destructive copy of the current files, so a repair can be undone
+  shutil.rmtree(cand, ignore_errors=True)
+  os.makedirs(cand, exist_ok=True)
+  saved, everything, total, truncated = [], [], 0, False
+  for p, m, s in walk():
+    everything.append(p)
+    if s > MAX_COPY or total + s > BACKUP_TOTAL:
+      truncated = True
+      continue
+    d = dest(p)
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    shutil.copy2(p, d)
+    saved.append(p)
+    total += s
+  if len(everything) >= MAX_FILES:
+    truncated = True
+  for p in EXTRA:
+    if os.path.isfile(p):
+      shutil.copy2(p, os.path.join(cand, os.path.basename(p)))
+  with open(os.path.join(cand, "manifest.json"), "w") as fh:
+    json.dump({"files": saved, "all": everything, "complete": not truncated}, fh)
+  print(json.dumps({"ok": True, "files": len(saved)}))
+
+elif cmd == "rollback":
+  with open(os.path.join(cand, "manifest.json")) as fh:
+    snap = json.load(fh)
+  n = 0
+  for p in snap["files"]:
+    if not any(os.path.normpath(p).startswith(os.path.normpath(r) + os.sep) for r in roots):
+      continue
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    shutil.copy2(dest(p), p)
+    n += 1
+  if snap.get("complete"):
+    before = set(snap["all"])
+    for p, m, s in list(walk()):
+      if p not in before:
+        try:
+          os.remove(p)
+        except OSError:
+          pass
+  for name in ("spec_suite.py", "constraints.md"):
+    src = os.path.join(cand, name)
+    if os.path.isfile(src):
+      shutil.copy2(src, os.path.join(TMP, name))
+  print(json.dumps({"ok": True, "files": n}))
+
 elif cmd == "restore":
   if flag == "if-empty" and changed():
     print(json.dumps({"ok": True, "files": 0, "skipped": True}))
@@ -227,6 +277,30 @@ async def safe_restore(session, workdir: str, cand_dir: str) -> int:
     )
   except BaseException:  # pylint: disable=broad-exception-caught
     return -1
+  finally:
+    if was_set:
+      cancelled.set()
+
+
+async def checkpoint_workspace(session, workdir: str) -> int:
+  """Copies the current workspace files to `CHECKPOINT_DIR`; -1 on failure.
+
+  Unlike `archive_candidate` nothing is removed, so it is safe before a repair.
+  """
+  return await _run(session, workdir, "save", CHECKPOINT_DIR)
+
+
+async def rollback_workspace(session, workdir: str) -> int:
+  """Puts the checkpointed files back and removes files created since.
+
+  Works after a cancel too (see `safe_restore`). Returns -1 on failure.
+  """
+  cancelled = getattr(session, "cancelled", None)
+  was_set = cancelled is not None and cancelled.is_set()
+  if was_set:
+    cancelled.clear()
+  try:
+    return await _run(session, workdir, "rollback", CHECKPOINT_DIR)
   finally:
     if was_set:
       cancelled.set()

@@ -26,6 +26,7 @@ import prescan  # noqa: E402
 import prompts  # noqa: E402
 import serve  # noqa: E402
 import tournament  # noqa: E402
+import vision_mcp  # noqa: E402
 
 
 class Relay:
@@ -1328,6 +1329,417 @@ class JudgePromptTest(unittest.TestCase):
       self.assertIn(word, text)
     self.assertNotIn("MAPTEXT", prompts.tournament_judge_instruction("T", "", cands))
     self.assertNotIn("artifacts/", text + prompts.candidate_strategy_note(1) + tournament.TOURNEY_SCRIPT)
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+GIF = b"GIF89a" + b"\x00" * 32
+WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 32
+
+
+class VisionToolTest(unittest.TestCase):
+
+  def setUp(self):
+    self.files, self.asked, self.reshaped = {}, [], []
+    self.patches = [
+        mock.patch.object(vision_mcp, "read_bytes", self.read),
+        mock.patch.object(vision_mcp, "ask_model", self.ask),
+        mock.patch.object(vision_mcp, "reshape", self.reshape),
+        mock.patch.dict(os.environ, TASK_WORKDIR="/app", VISION_NATIVE_IMAGE="0"),
+    ]
+    for p in self.patches:
+      p.start()
+
+  def tearDown(self):
+    for p in self.patches:
+      p.stop()
+
+  def read(self, path):
+    if path not in self.files:
+      raise ValueError(f"no such file {path}")
+    return self.files[path]
+
+  def ask(self, data, mime, question):
+    self.asked.append((mime, len(data), question))
+    return "ANSWER about the drawing"
+
+  def reshape(self, path, data, box):
+    self.reshaped.append(box)
+    return data, "cropped and enlarged"
+
+  def test_magic_bytes(self):
+    for data, mime in ((PNG, "image/png"), (JPEG, "image/jpeg"),
+                       (GIF, "image/gif"), (WEBP, "image/webp")):
+      self.assertEqual(vision_mcp.detect_mime(data), mime)
+    for data in (b"RIFF\x00\x00\x00\x00WAVEfmt ", b"%PDF-1.7", b"plain text", b""):
+      self.assertIsNone(vision_mcp.detect_mime(data))
+
+  def test_image_is_described_by_the_model(self):
+    for name, data, mime in (("a.png", PNG, "image/png"), ("b.jpg", JPEG, "image/jpeg"),
+                             ("c.gif", GIF, "image/gif"), ("d.webp", WEBP, "image/webp")):
+      self.files["/app/" + name] = data
+      out = vision_mcp.view_image(name, "what is the width?")
+      self.assertEqual([b["type"] for b in out], ["text"])
+      self.assertIn("ANSWER about the drawing", out[0]["text"])
+      self.assertIn(mime, out[0]["text"])
+    self.assertEqual(self.asked[0][2], "what is the width?")
+    vision_mcp.view_image("a.png")
+    self.assertEqual(self.asked[-1][2], vision_mcp.DEFAULT_QUESTION)
+
+  def test_extension_does_not_matter_only_bytes(self):
+    self.files["/app/drawing.png"] = b"not really an image\n"
+    out = vision_mcp.view_image("drawing.png")
+    self.assertIn("not a png/jpeg/gif/webp", out[0]["text"])
+    self.assertEqual(self.asked, [])
+    self.files["/app/bin.png"] = b"\x00\x01\x02" * 10
+    self.assertIn("binary file", vision_mcp.view_image("bin.png")[0]["text"])
+    self.files["/app/real.dat"] = PNG
+    self.assertIn("image/png", vision_mcp.view_image("/app/real.dat")[0]["text"])
+
+  def test_size_cap_without_pil_is_rejected(self):
+    self.files["/app/big.png"] = PNG + b"\x00" * vision_mcp.MAX_IMAGE
+    out = vision_mcp.view_image("big.png")
+    self.assertIn("over the 8 MB limit", out[0]["text"])
+    self.assertEqual(self.asked, [])
+    self.assertEqual(self.reshaped, [None])  # a downscale was attempted first
+
+  def test_crop_validation_and_pass_through(self):
+    self.files["/app/a.png"] = PNG
+    for bad in ([0, 0, 2, 1], [0.5, 0.5, 0.2, 0.9], [0, 0, 1], "x"):
+      self.assertIn("crop must be", vision_mcp.view_image("a.png", crop=bad)[0]["text"])
+    out = vision_mcp.view_image("a.png", "q", crop=[0.1, 0.1, 0.5, 0.5])
+    self.assertEqual(self.reshaped, [[0.1, 0.1, 0.5, 0.5]])
+    self.assertIn("cropped and enlarged", out[0]["text"])
+
+  def test_missing_file_and_empty_path_never_crash(self):
+    self.assertIn("path is required", vision_mcp.view_image("")[0]["text"])
+    out = []
+    vision_mcp.send = out.append
+    try:
+      vision_mcp.call(7, {"name": "view_image", "arguments": {"path": "nope.png"}})
+    finally:
+      vision_mcp.send = lambda m: None
+    self.assertTrue(out[0]["result"]["isError"])
+    self.assertIn("no such file", out[0]["result"]["content"][0]["text"])
+
+  def test_model_failure_is_text(self):
+    self.files["/app/a.png"] = PNG
+    def boom(*a):
+      raise OSError("gateway down")
+    with mock.patch.object(vision_mcp, "ask_model", boom):
+      out = vision_mcp.view_image("a.png")
+    self.assertIn("vision model call failed (gateway down)", out[0]["text"])
+
+  def test_native_image_block_is_opt_in(self):
+    self.files["/app/a.png"] = PNG
+    with mock.patch.dict(os.environ, VISION_NATIVE_IMAGE="1"):
+      out = vision_mcp.view_image("a.png")
+    self.assertEqual([b["type"] for b in out], ["image", "text"])
+    self.assertEqual(out[0]["mimeType"], "image/png")
+
+  def test_pdf_page_is_rendered(self):
+    self.files["/app/d.pdf"] = b"%PDF-1.4 x"
+    with mock.patch.object(vision_mcp, "render_pdf_page", lambda p, n: (PNG, f"{p} page {n}")):
+      out = vision_mcp.view_image("d.pdf", page=3)
+    self.assertIn("/app/d.pdf page 3", out[0]["text"])
+    with mock.patch.object(vision_mcp, "render_pdf_page", lambda p, n: (None, "no renderer")):
+      self.assertIn("no renderer", vision_mcp.view_image("d.pdf")[0]["text"])
+
+  def test_stdio_protocol(self):
+    reqs = "\n".join(json.dumps(m) for m in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "view_image", "arguments": {"path": ""}}},
+    )) + "\n"
+    out = subprocess.run([sys.executable, str(ROOT / "vision_mcp.py")], input=reqs,
+                         capture_output=True, text=True, timeout=60).stdout
+    got = {m["id"]: m for m in map(json.loads, out.splitlines())}
+    self.assertEqual(got[2]["result"]["tools"][0]["name"], "view_image")
+    self.assertIn("path is required", got[3]["result"]["content"][0]["text"])
+
+
+class VisionWiringTest(unittest.TestCase):
+
+  def test_vision_server_is_configured_without_the_key(self):
+    cfg = serve.hermes_config(session([{"name": "tools"}]), Relay())
+    entry = cfg["mcp_servers"]["vision"]
+    self.assertTrue(entry["args"][0].endswith("vision_mcp.py"))
+    self.assertEqual(entry["env"]["VISION_BASE_URL"], "http://gateway.test/v1")
+    self.assertEqual(entry["env"]["TASK_WORKDIR"], "/app")
+    self.assertEqual(entry["env"]["VISION_API_KEY"], "${TASK_MODEL_API_KEY}")
+    self.assertIn("tools", cfg["mcp_servers"])
+    self.assertNotIn('"k"', json.dumps(cfg))
+    self.assertIn("vision", serve.DISABLED_TOOLSETS)  # hermes's host-side toolset stays off
+
+  def test_vision_can_be_disabled_and_never_shadows_a_task_server(self):
+    with mock.patch.dict(os.environ, ENABLE_VISION_MCP="0"):
+      self.assertNotIn("vision", serve.hermes_config(session(), Relay())["mcp_servers"])
+    cfg = serve.hermes_config(session([{"name": "vision"}]), Relay())
+    self.assertEqual(cfg["mcp_servers"]["vision"]["url"], "http://127.0.0.1:1/mcp/vision")
+    self.assertIn("vision_", cfg["mcp_servers"])
+
+  def test_stage_turn_caps(self):
+    self.assertEqual((serve.max_turns("worker"), serve.max_turns("verifier"),
+                      serve.max_turns("repair")), (220, 30, 120))
+    with mock.patch.dict(os.environ, MAX_TURNS_WORKER="50", MAX_TURNS_VERIFIER="x"):
+      self.assertEqual(serve.max_turns("worker"), 50)
+      self.assertEqual(serve.max_turns("verifier"), 30)
+    self.assertEqual(serve.hermes_config(session(), Relay())["agent"]["max_turns"], 220)
+    self.assertEqual(serve.hermes_config(session(), Relay(), 30)["agent"]["max_turns"], 30)
+
+  def test_prepare_home_writes_the_stage_cap(self):
+    for stage, cap in (("worker", 220), ("verifier", 30), ("repair", 120)):
+      with tempfile.TemporaryDirectory() as d:
+        home = pathlib.Path(d) / "h"
+        serve.prepare_home(home, session(), Relay(), stage)
+        cfg = json.loads((home / "config.yaml").read_text())
+        self.assertEqual(cfg["agent"]["max_turns"], cap)
+
+
+class StubDetectionTest(GateTest):
+  test_valid_files_pass = test_broken_files_are_reported = None
+  test_ifc_body_tessellation_defects = test_ifc_unit_collapse_uses_world_space_centroids = None
+  test_ifc_product_cap_counts_only_body_products = test_ifc_timeout_preserves_fast_defects = None
+  test_gate_never_raises = None
+
+  STUB = b'"""Implement me."""\n\ndef solve(x):\n    raise NotImplementedError\n'
+
+  def gate_with(self, files, shipped):
+    with tempfile.TemporaryDirectory() as d:
+      manifest = pathlib.Path(d) / "manifest.json"
+      if shipped is not None:
+        manifest.write_text(json.dumps(shipped))
+      text = checks.GATE_SCRIPT.replace('"/tmp/_stub_manifest.json"', repr(str(manifest)))
+      return self.run_gate_at(files, text)
+
+  def run_gate_at(self, files, text):
+    # files are placed under a workdir whose path the manifest keys must match
+    with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      work = root / "work"
+      work.mkdir()
+      for name, data in files.items():
+        (work / name).write_bytes(data)
+      text = text.replace("shipped = {}", "shipped = {}")
+      script = root / "gate.py"
+      script.write_text(text, encoding="utf-8")
+      import hashlib
+      manifest = text.split("STUB_MANIFEST = ", 1)[1].split("\n", 1)[0]
+      path = pathlib.Path(eval(manifest))
+      if path.exists():
+        raw = json.loads(path.read_text())
+        path.write_text(json.dumps({str(work / k): v for k, v in raw.items()}))
+      out = subprocess.run([sys.executable, str(script), str(work), "3600"],
+                           capture_output=True, text=True, check=True, timeout=60).stdout
+    return checks.parse_gate_output(out)
+
+  @staticmethod
+  def entry(data):
+    import hashlib
+    return [hashlib.sha256(data).hexdigest(), len(data)]
+
+  def test_byte_identical_stub_is_a_defect(self):
+    out = self.gate_with({"solution.py": self.STUB}, {"solution.py": self.entry(self.STUB)})
+    self.assertTrue(any("byte-identical" in d and "solution.py" in d for d in out), out)
+
+  def test_edited_stub_that_still_only_raises_is_a_defect(self):
+    edited = self.STUB + b"# touched\n"
+    out = self.gate_with({"solution.py": edited}, {"solution.py": self.entry(self.STUB)})
+    self.assertEqual(len(out), 1)
+    self.assertIn("NotImplementedError/SystemExit", out[0])
+    exit_only = b"import sys\n\ndef main():\n    sys.exit(1)\n"
+    self.assertEqual(len(self.gate_with({"solution.py": exit_only}, None)), 1)
+
+  def test_real_implementation_passes(self):
+    real = b"def solve(x):\n    if x < 0:\n        raise NotImplementedError\n    return x * 2\n"
+    self.assertEqual(self.gate_with({"solution.py": real}, {"solution.py": self.entry(self.STUB)}), [])
+    guard = b"def helper():\n    raise NotImplementedError\n\nresult = helper if False else 3\nprint(result)\n"
+    self.assertEqual(self.gate_with({"solution.py": guard}, None), [])
+
+  def test_other_unchanged_python_files_are_not_deliverables(self):
+    tool = b"def f():\n    raise NotImplementedError\n"
+    out = self.gate_with({"helper.py": tool}, {"helper.py": self.entry(tool)})
+    self.assertEqual(out, [])
+
+  def test_snapshot_script_records_py_hashes_once(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      (root / "w" / "sub").mkdir(parents=True)
+      (root / "w" / "solution.py").write_bytes(self.STUB)
+      (root / "w" / "sub" / "t.py").write_bytes(b"x=1\n")
+      (root / "w" / "data.csv").write_bytes(b"a,b\n")
+      script, manifest = root / "snap.py", root / "m.json"
+      script.write_text(checks.STUB_SCRIPT)
+      run = lambda: subprocess.run([sys.executable, str(script), str(manifest), str(root / "w")],
+                                   check=True, timeout=60)
+      run()
+      got = json.loads(manifest.read_text())
+      self.assertEqual(sorted(pathlib.Path(k).name for k in got), ["solution.py", "t.py"])
+      self.assertEqual(got[str(root / "w" / "solution.py")], self.entry(self.STUB))
+      (root / "w" / "solution.py").write_bytes(b"def solve(x):\n    return 1\n")
+      run()  # a later call must not overwrite the task-start snapshot
+      self.assertEqual(json.loads(manifest.read_text()), got)
+
+  def test_snapshot_never_raises(self):
+    class Bad:
+      workdir = "/app"
+      async def write_file(self, *a):
+        raise RuntimeError("down")
+    self.assertFalse(asyncio.run(checks.snapshot_stubs(Bad())))
+    self.assertFalse(asyncio.run(checks.snapshot_stubs(types.SimpleNamespace(workdir="/"))))
+
+
+class CheckpointRollbackTest(TournamentScriptTest):
+  test_isolation_and_restore = test_safe_restore_works_after_cancel_and_keeps_flag = None
+  test_failures_never_raise_and_never_delete = None
+
+  def test_rollback_restores_files_and_removes_new_ones(self):
+    (self.out / "result.xlsx").write_text("good")
+    (self.work / "solution.py").write_text("v1")
+    (self.tmp / "spec_suite.py").write_text("# suite v1")
+    self.assertGreaterEqual(self.run_(tournament.checkpoint_workspace(self.s, str(self.work))), 3)
+    (self.out / "result.xlsx").write_text("BROKEN")
+    (self.work / "solution.py").unlink()
+    (self.out / "extra.bin").write_text("new")
+    (self.tmp / "spec_suite.py").write_text("# suite v2")
+    self.assertGreaterEqual(self.run_(tournament.rollback_workspace(self.s, str(self.work))), 3)
+    self.assertEqual((self.out / "result.xlsx").read_text(), "good")
+    self.assertEqual((self.work / "solution.py").read_text(), "v1")
+    self.assertFalse((self.out / "extra.bin").exists())
+    self.assertEqual((self.tmp / "spec_suite.py").read_text(), "# suite v1")
+    self.inputs_intact()
+
+  def test_checkpoint_is_non_destructive_and_failures_return_minus_one(self):
+    (self.out / "r.txt").write_text("keep")
+    self.run_(tournament.checkpoint_workspace(self.s, str(self.work)))
+    self.assertEqual((self.out / "r.txt").read_text(), "keep")
+    self.inputs_intact()
+    self.assertEqual(self.run_(tournament.checkpoint_workspace(types.SimpleNamespace(), "/w")), -1)
+    self.assertEqual(self.run_(tournament.rollback_workspace(types.SimpleNamespace(), "/w")), -1)
+
+  def test_rollback_after_cancel_keeps_the_flag(self):
+    self.run_(tournament.checkpoint_workspace(self.s, str(self.work)))
+    self.s.cancelled.set()
+    self.assertGreaterEqual(self.run_(tournament.rollback_workspace(self.s, str(self.work))), 0)
+    self.assertTrue(self.s.cancelled.is_set())
+
+
+class GuardedRepairTest(ServeFlowTest):
+  test_zero_request_crash_retries_once = test_crash_is_retried_only_once = None
+  test_failure_after_requests_does_not_retry = test_cancelled_does_not_retry = None
+  test_defects_trigger_one_fix_turn = test_clean_short_or_late_tasks_do_not_fix = None
+
+  def setUp(self):
+    super().setUp()
+    self.calls = []
+    self.old_t = (tournament.checkpoint_workspace, tournament.rollback_workspace)
+    async def save(*a):
+      self.calls.append("save")
+      return 4
+    async def undo(*a):
+      self.calls.append("rollback")
+      return 4
+    tournament.checkpoint_workspace, tournament.rollback_workspace = save, undo
+
+  def tearDown(self):
+    tournament.checkpoint_workspace, tournament.rollback_workspace = self.old_t
+    super().tearDown()
+
+  def run_solve(self, session, gates):
+    gates = list(gates)
+    async def gate(*a):
+      return gates.pop(0) if gates else []
+    checks.deterministic_gate = gate
+    self.codes = [(0, 1)] * 5
+    self.texts = ["worker", "repaired"]
+    with tempfile.TemporaryDirectory():
+      return asyncio.run(serve.solve(session))
+
+  def test_worse_repair_is_rolled_back(self):
+    s = FakeSession()
+    self.run_solve(s, [["a: bad"], ["a: bad", "b: new"]])
+    self.assertEqual(self.calls, ["save", "rollback"])
+    self.assertTrue(any("rolled back" in line for line in s.logs))
+
+  def test_better_or_equal_repair_is_kept(self):
+    self.run_solve(FakeSession(), [["a: bad"], []])
+    self.assertEqual(self.calls, ["save"])
+    self.calls.clear()
+    self.runs.clear()
+    self.run_solve(FakeSession(), [["a: bad"], ["a: bad"]])
+    self.assertEqual(self.calls, ["save"])
+
+  def test_clean_deliverables_take_no_snapshot(self):
+    self.run_solve(FakeSession(), [[]])
+    self.assertEqual(self.calls, [])
+
+  def test_repair_runs_with_the_repair_turn_cap(self):
+    caps = []
+    real = serve.prepare_home
+    def spy(home, session, relay, stage="worker"):
+      caps.append(stage)
+      return real(home, session, relay, stage)
+    serve.prepare_home = spy
+    try:
+      self.run_solve(FakeSession(), [["a: bad"], []])
+    finally:
+      serve.prepare_home = real
+    self.assertEqual(caps, ["worker", "repair"])
+
+  def test_stub_snapshot_runs_once_on_full_tasks_only(self):
+    seen = []
+    real = checks.snapshot_stubs
+    async def spy(session):
+      seen.append(1)
+      return True
+    checks.snapshot_stubs = spy
+    try:
+      self.run_solve(FakeSession(), [[]])
+      self.run_solve(FakeSession(timeout=600), [])
+    finally:
+      checks.snapshot_stubs = real
+    self.assertEqual(seen, [1])
+
+
+class PromptsV12Test(unittest.TestCase):
+
+  def roles(self):
+    return {
+        "worker": prompts.build_instruction("t", prompts.FULL_TASK_SEC),
+        "verifier": prompts.verifier_instruction("t", "s"),
+        "repair": prompts.repair_from_review_instruction("t", "r"),
+        "judge": prompts.tournament_judge_instruction("t", "", []),
+    }
+
+  def test_view_image_note(self):
+    for role in ("worker", "verifier", "judge"):
+      text = self.roles()[role]
+      self.assertIn("view_image", text, role)
+      self.assertIn("ASCII art", text, role)
+    self.assertNotIn("view_image", prompts.build_instruction("t", 600))
+
+  def test_spatial_rules_reach_every_role(self):
+    for role, text in self.roles().items():
+      for phrase in ("end-to-end skeleton", "unrequested background geometry",
+                     "flush\ntouching (0 mm gap) as a hard clash", ">= 5% or\n>= 50 mm",
+                     "BEFORE finalizing the design"):
+        self.assertIn(phrase, text, role)
+    self.assertIn("directly from the source drawings", self.roles()["worker"])
+
+  def test_register_rules_reach_every_role(self):
+    for role, text in self.roles().items():
+      for phrase in ("one atomic row per constraint", "bare atomic identifiers",
+                     "timing/dates", "reviewer\ncredentials/registration",
+                     "superseded status", "prior closure", "missing metadata"):
+        self.assertIn(phrase, text, role)
+
+  def test_new_clauses_have_no_banned_references(self):
+    text = "\n".join(self.roles().values()) + vision_mcp.GUIDE + vision_mcp.TOOLS[0]["description"]
+    for word in ("artifacts/", "dev grader", "dev-grader", "dev_grader", "hydrogen"):
+      self.assertNotIn(word, text.lower())
+    self.assertNotRegex(text, r"\b[A-Z]\d{2}\b")
 
 
 if __name__ == "__main__":

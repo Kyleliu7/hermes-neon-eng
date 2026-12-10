@@ -70,6 +70,28 @@ handled by `taskbridge.py`.
   `VERDICT: PASS` returns it without candidate 2 or the judge. Otherwise candidate 2 runs
   independently and the judge receives the triage findings. `TOURNAMENT_ADAPTIVE=0` always runs both.
 
+- **Vision (`view_image`):** Hermes v0.22.2 cannot show a model pixels returned by a tool (an MCP
+  `ImageContent` block becomes a `MEDIA:` text tag, Chat Completions tool results are text only, and its
+  `vision` toolset reads host files, so that toolset stays off). `vision_mcp.py` is a stdlib stdio MCP
+  server wired into Hermes's `mcp_servers` (name `vision`; tool `mcp_vision_view_image`). It reads
+  png/jpeg/gif/webp (magic bytes, 8 MB cap) or a PDF page through the relay, optionally crops/enlarges
+  or shrinks it inside the container (PIL when present; otherwise the full image), asks the gateway model
+  about it and returns the answer as text. The key is a `${TASK_MODEL_API_KEY}` reference, never written to
+  `config.yaml`. `ENABLE_VISION_MCP=0` turns it off; `VISION_MODEL` overrides the model;
+  `VISION_NATIVE_IMAGE=1` also returns the image block.
+- **Turn caps:** each stage gets its own `agent.max_turns`: worker/candidates/judge 220
+  (`MAX_TURNS_WORKER`), verifier and triage 30 (`MAX_TURNS_VERIFIER`), repair 120 (`MAX_TURNS_REPAIR`).
+- **Unchanged-stub gate:** on full tasks the `.py` files shipped with the task are hashed at start; the gate
+  flags `solution.py` (or any `.py` in `/output`) that is byte-identical to its shipped stub or only raises
+  `NotImplementedError`/`SystemExit`.
+- **Snapshot-guarded repair:** before each repair turn the workspace files are copied to
+  `/tmp/_repair_checkpoint`; if the gate then reports more defects than before, they are put back
+  (and files created by the repair removed) and the worker's answer stands.
+- **Playbook additions:** `view_image` for drawings, strict 3D rules (early end-to-end skeleton, no
+  unrequested geometry, 0 mm contact is a clash, >= 5% / 50 mm clearance, coordinates re-derived from the
+  source before `/tmp/spec_suite.py`) and register rules (one atomic row per constraint, bare IDs, every
+  independent invalidation ground checked) reach the worker, verifier, repair and judge prompts.
+
 ## Files
 
 | File | What it is |
@@ -79,7 +101,8 @@ handled by `taskbridge.py`.
 | `prescan.py` | Pre-scan script + `authority_map()` run before the worker |
 | `prompts.py` | **Seam:** `build_instruction()`, `verifier_instruction()`, `repair_from_review_instruction()`; `ENGINEERING_NOTES` playbook, added only when the time limit is >= 900 s |
 | `checks.py` | **Seam:** `final_answer()`, `parse_verdict()` plus `deterministic_gate()`, a stdlib-only deliverable check run in the task container |
-| `tournament.py` | Stdlib-only baseline / archive / restore helper for the best-of-2 tournament |
+| `tournament.py` | Stdlib-only baseline / archive / restore helper for the best-of-2 tournament, plus the pre-repair checkpoint / rollback |
+| `vision_mcp.py` | Stdio MCP server with the `view_image` tool (images and PDF pages) |
 | `taskbridge.py` | Serve protocol, relay, MCP passthrough (unchanged from the sample) |
 | `task_env/` | Hermes plugin that runs commands in the task container (unchanged) |
 | `tests/test_entry.py` | Offline tests: `python -m unittest discover -s tests` |

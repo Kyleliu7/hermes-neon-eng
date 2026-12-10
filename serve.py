@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any
@@ -40,8 +41,13 @@ import tournament
 
 HERE = pathlib.Path(__file__).resolve().parent
 HERMES = "/opt/harness/venv/bin/hermes"
-# hermes's own default turn cap: the task's time limit is what ends a run
-MAX_TURNS = 500
+# Per-stage caps on agent turns (tool-call rounds), so no stage can loop for
+# thousands of calls. Each is overridable through its environment variable.
+TURN_CAPS = {
+    "worker": ("MAX_TURNS_WORKER", 220),
+    "verifier": ("MAX_TURNS_VERIFIER", 30),
+    "repair": ("MAX_TURNS_REPAIR", 120),
+}
 # hermes is told to wrap up this long before the limit
 BUDGET_MARGIN_SEC = 600
 STOP_BEFORE_SEC = 60
@@ -110,6 +116,11 @@ TIMEOUT_ENV = {
 }
 # turns a delegated subagent may take (hermes's default is 250)
 DELEGATE_MAX_ITERATIONS = 50
+# `view_image` (vision_mcp.py) is served as an MCP tool; hermes's own `vision`
+# toolset reads files on the host, not in the task container, so it stays off.
+VISION_ENV = "ENABLE_VISION_MCP"
+VISION_SERVER = "vision"
+PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
 # Toolsets switched off: they need the internet, a display or a person, keep
 # state between runs, or are not needed for one task in a container.
 DISABLED_TOOLSETS = [
@@ -198,14 +209,57 @@ def summary_route() -> dict[str, Any]:
   return route
 
 
+def max_turns(stage: str = "worker") -> int:
+  """Returns the agent turn cap for a stage: worker, verifier or repair."""
+  name, default = TURN_CAPS.get(stage, TURN_CAPS["worker"])
+  return taskbridge.positive_int(os.environ.get(name), default)
+
+
+def vision_server(session: taskbridge.Session) -> dict[str, Any]:
+  """Returns the stdio MCP entry that serves `view_image`, or {} when off.
+
+  The server runs beside hermes, reads images from the task container through
+  the relay and asks the same gateway model about them. The model key is passed
+  as a `${...}` reference that hermes resolves from its own environment, so it
+  is never written to `config.yaml`.
+  """
+  if os.environ.get(VISION_ENV, "1") == "0" or not os.environ.get(
+      "MODEL_BASE_URL"
+  ):
+    return {}
+  env = {
+      "TASK_RELAY_URL": "${TASK_RELAY_URL}",
+      "TASK_WORKDIR": session.workdir,
+      "VISION_BASE_URL": os.environ["MODEL_BASE_URL"],
+      "VISION_MODEL": os.environ.get("VISION_MODEL")
+      or os.environ.get("MODEL_NAME", ""),
+      "VISION_API_KEY": "${" + KEY_ENV + "}",
+  }
+  env.update({k: os.environ[k] for k in PROXY_ENV if os.environ.get(k)})
+  name = VISION_SERVER
+  taken = {s["name"] for s in session.mcp_servers}
+  while name in taken:
+    name += "_"
+  return {
+      name: {
+          "command": sys.executable,
+          "args": [str(HERE / "vision_mcp.py")],
+          "env": env,
+      }
+  }
+
+
 def hermes_config(
-    session: taskbridge.Session, relay: taskbridge.Relay
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    turns: int | None = None,
 ) -> dict[str, Any]:
   """Builds the Hermes `config.yaml` dictionary for a task session.
 
   Args:
     session: The active task session.
     relay: The local HTTP relay for the task container.
+    turns: The stage's agent turn cap (the worker's when omitted).
 
   Returns:
     The configuration dictionary to serialize as `config.yaml`.
@@ -214,7 +268,7 @@ def hermes_config(
       **model_config(),
       "toolsets": ["hermes-cli"],
       "agent": {
-          "max_turns": MAX_TURNS,
+          "max_turns": turns or max_turns("worker"),
           "disabled_toolsets": DISABLED_TOOLSETS,
           "reasoning_effort": reasoning_effort(),
       },
@@ -233,8 +287,11 @@ def hermes_config(
       "updates": {"check": False},
       "plugins": {"enabled": ["task_env"]},
       "mcp_servers": {
-          s["name"]: {"url": relay.mcp_url(s["name"])}
-          for s in session.mcp_servers
+          **{
+              s["name"]: {"url": relay.mcp_url(s["name"])}
+              for s in session.mcp_servers
+          },
+          **vision_server(session),
       },
   }
 
@@ -479,9 +536,15 @@ async def chat(
 
 
 def prepare_home(
-    home: pathlib.Path, session: taskbridge.Session, relay: taskbridge.Relay
+    home: pathlib.Path,
+    session: taskbridge.Session,
+    relay: taskbridge.Relay,
+    stage: str = "worker",
 ) -> None:
-  """Creates an isolated Hermes home (plugin, config, no saved state)."""
+  """Creates an isolated Hermes home (plugin, config, no saved state).
+
+  `stage` (worker, verifier or repair) picks the agent turn cap.
+  """
   home.mkdir(parents=True, exist_ok=True)
   shutil.copytree(HERE / "task_env", home / "plugins" / "task_env")
   # hermes saves long command output to a local file and points the model at
@@ -491,7 +554,7 @@ def prepare_home(
   (home / "cache" / "terminal-output").touch()
   # written as JSON, which is valid YAML, so serve.py does not need PyYAML
   (home / "config.yaml").write_text(
-      json.dumps(hermes_config(session, relay), indent=2)
+      json.dumps(hermes_config(session, relay, max_turns(stage)), indent=2)
   )
 
 
@@ -518,6 +581,8 @@ async def solve(session: taskbridge.Session) -> str:
     async with taskbridge.Relay(session) as relay:
       prepare_home(home, session, relay)
       amap = await prescan.authority_map(session, timeout)
+      if full:
+        await checks.snapshot_stubs(session)
       if amap:
         await session.log(f"prescan: authority map {len(amap)} chars")
       judged, outcome = False, None
@@ -535,10 +600,11 @@ async def solve(session: taskbridge.Session) -> str:
             prompts.build_instruction(session.instruction, timeout, amap),
         )
       if full:
-        await repair(session, relay, home, started)
+        open_defects = await repair(session, relay, home, started)
         if not judged:  # the tournament judge already audited the result
           revised = await verify(
-              session, relay, pathlib.Path(scratch), started, events, amap
+              session, relay, pathlib.Path(scratch), started, events, amap,
+              open_defects or 0,
           )
           if revised:
             events.result = {"text": revised}
@@ -736,7 +802,7 @@ async def triage_candidate(
   ):
     return "SKIPPED", ""
   home = scratch / "triage"
-  prepare_home(home, session, relay)
+  prepare_home(home, session, relay, "verifier")
   with keep_final(session):
     done, review = await chat(
         session,
@@ -772,31 +838,59 @@ def clip(text: str, limit: int) -> str:
   return f"{text[:limit].rstrip()} ... [truncated, {len(text)} chars]"
 
 
+async def rollback_if_worse(
+    session: taskbridge.Session, saved: int, before: int, after: int
+) -> bool:
+  """Restores the pre-repair deliverables when a repair left more defects."""
+  if saved < 0 or after <= before:
+    return False
+  restored = await tournament.rollback_workspace(session, session.workdir)
+  await session.log(
+      f"repair made it worse ({before} -> {after} defects);"
+      f" rolled back ({'ok' if restored >= 0 else 'failed'})"
+  )
+  return restored >= 0
+
+
 async def repair(
     session: taskbridge.Session,
     relay: taskbridge.Relay,
     home: pathlib.Path,
     started: float,
-) -> None:
-  """Checks the deliverables; runs at most one Hermes turn to fix defects."""
+) -> int | None:
+  """Checks the deliverables; runs at most one Hermes turn to fix defects.
+
+  The deliverables are saved before the repair turn and put back if the turn
+  leaves more defects than it found, so a repair never makes things worse.
+
+  Returns:
+    The number of defects left, or None when the gate did not run.
+  """
 
   def enough(seconds: float) -> bool:
     left = session.time_left()
     return not session.cancelled.is_set() and (left is None or left > seconds)
 
   if not enough(GATE_MIN_SEC):
-    return
+    return None
   defects = await checks.deterministic_gate(session, time.monotonic() - started)
   if not defects:
-    return
+    return 0
   await session.log("deliverable check: " + "; ".join(defects[:10]))
   if not enough(FIX_MIN_SEC):
-    return
+    return len(defects)
+  fix_home = home.parent / "fix"
+  prepare_home(fix_home, session, relay, "repair")
+  saved = await tournament.checkpoint_workspace(session, session.workdir)
   with keep_final(session):
-    await chat(session, relay, home, prompts.fix_instruction(defects))
-  if enough(GATE_MIN_SEC):
-    left = await checks.deterministic_gate(session, time.monotonic() - started)
-    await session.log(f"deliverable check after fix: {len(left)} defects")
+    await chat(session, relay, fix_home, prompts.fix_instruction(defects))
+  if not enough(GATE_MIN_SEC):
+    return len(defects)
+  left = await checks.deterministic_gate(session, time.monotonic() - started)
+  await session.log(f"deliverable check after fix: {len(left)} defects")
+  if await rollback_if_worse(session, saved, len(defects), len(left)):
+    return len(defects)
+  return len(left)
 
 
 async def verify(
@@ -806,6 +900,7 @@ async def verify(
     started: float,
     worker: Events,
     amap: str = "",
+    baseline: int = 0,
 ) -> str:
   """Runs a fresh-context peer review and at most one repair turn on FAIL.
 
@@ -824,7 +919,7 @@ async def verify(
   summary = worker.answer or session.final_message
   cap = min(int(remaining() * VERIFY_SHARE), VERIFY_MAX_SEC)
   home = scratch / "verifier"
-  prepare_home(home, session, relay)
+  prepare_home(home, session, relay, "verifier")
   with keep_final(session):
     done, review = await chat(
         session,
@@ -847,7 +942,8 @@ async def verify(
   ):
     return ""
   home = scratch / "repair"
-  prepare_home(home, session, relay)
+  prepare_home(home, session, relay, "repair")
+  saved = await tournament.checkpoint_workspace(session, session.workdir)
   with keep_final(session):
     _, fixed = await chat(
         session,
@@ -866,6 +962,12 @@ async def verify(
       await session.log("deliverable check after review: " + "; ".join(defects[:10]))
       with keep_final(session):
         await chat(session, relay, home, prompts.fix_instruction(defects))
+      if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
+        defects = await checks.deterministic_gate(
+            session, time.monotonic() - started
+        )
+    if await rollback_if_worse(session, saved, baseline, len(defects)):
+      return ""  # the worker's answer describes the restored files
   return fixed.answer
 
 

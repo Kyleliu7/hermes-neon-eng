@@ -84,6 +84,33 @@ hard constraint, scenario/load case, geometric exclusion and code/contract rule
 has an explicit, traceable register row (zero unregistered constraints, zero
 fabricated rows)."""
 
+VISION_NOTE = """Drawings and images: look at every PNG/JPEG/GIF/WebP drawing, scan and rendered
+PDF page directly with the `view_image` tool (MCP tool `mcp_vision_view_image`;
+arguments: path, question, optional crop as [x0, y0, x1, y1] fractions of the
+image, page for a PDF) instead of decoding pixels as ASCII art or spending shell
+calls on them. Ask specific questions, zoom with crop on small print, and
+cross-check every dimension you read against the text and tables."""
+
+SPATIAL_RULES = """3D / geometry discipline. Build a runnable end-to-end skeleton early (generator,
+saved artifact, independent reader, `/tmp/spec_suite.py`) before deep extraction,
+then refine it. Never invent unrequested background geometry (extra walls,
+enclosures or decorative fixtures the spec does not ask for). Treat flush
+touching (0 mm gap) as a hard clash: keep positive clearance margins (>= 5% or
+>= 50 mm where geometry allows) and put every optional or diagnostic element
+under the same strict clash check. Re-derive every anchor, entry and datum
+coordinate directly from the source drawings/specs (use `view_image` on
+drawings), and write `/tmp/spec_suite.py` BEFORE finalizing the design."""
+
+REGISTER_RULES = """Registers and tables. Generate any requirements or compliance register directly
+from the `/tmp/spec_suite.py` assertions: one atomic row per constraint (never
+several limits in one row), using the clause's exact stated numbers and the
+task's own wording for scope and applies-to fields. Validate every CSV/table
+cell against its schema: ID, view and code columns hold bare atomic identifiers
+only, never narrative text appended. For review or audit tasks, test every
+independent invalidation ground separately: timing/dates, reviewer
+credentials/registration, revision or superseded status, prior closure and
+missing metadata."""
+
 FINAL_REPLY = """Make the final assistant message self-contained. Include final dispositions and
 any holds with release conditions, key verified numbers and margins, exact
 deliverable paths and exact source citations for the governing evidence."""
@@ -95,6 +122,7 @@ Phase 1 - Authority and spec-as-code. Read every input file that could matter
 Map if given to trace revisions, and note file, sheet/page and date for each
 input number.
 {FORENSIC_AUDIT}
+{VISION_NOTE}
 Before designing, write an executable constraint suite `/tmp/spec_suite.py`
 (scratch only, never in a deliverable folder): explicit assertions plus numeric
 margin printouts for EVERY HARD safety/code/feasibility constraint, unit, load
@@ -106,6 +134,7 @@ Phase 2 - Feasible first. Solve in Python (numpy, scipy, pandas; explicit
 units, no mental arithmetic). Include the model and sizing checks below in the
 suite.
 {ARTIFACT_ROUND_TRIP}
+{SPATIAL_RULES}
 Save a deliverable, then run `/tmp/spec_suite.py` until ALL hard constraints
 pass in ALL scenarios (0 FAIL).
 
@@ -117,6 +146,7 @@ paths (non-empty, valid format, no formula errors, no NaN/Inf), make numbers in
 BOM, tables and memos match the code outputs, and re-run `/tmp/spec_suite.py`
 one last time.
 {GEOMETRY_AND_AUDIT}
+{REGISTER_RULES}
 {FINAL_REPLY}
 """
 
@@ -186,6 +216,9 @@ summary and do not modify any deliverable.
 Check compliance with the following rules in scratch and report any gaps.
 {OPTIMIZATION_GUARDS}
 {GEOMETRY_AND_AUDIT}
+{SPATIAL_RULES}
+{REGISTER_RULES}
+{VISION_NOTE}
 5. Report any HOLD / conditional hold and use `VERDICT: FAIL` while it remains.
    End with a verdict line exactly `VERDICT: PASS` or `VERDICT: FAIL`, followed by
    a concise numbered list of exact engineering defects, missed constraints,
@@ -220,6 +253,8 @@ Fix every FAIL item:
    over-conservative, run a parametric cost/objective optimization pass
    against the suite, keeping 100% hard-constraint compliance.
 {OPTIMIZATION_GUARDS}
+{SPATIAL_RULES}
+{REGISTER_RULES}
 3. Update all deliverables cleanly at their required paths, make memo/BOM
    numbers match the code, confirm each file opens correctly, and finish with
    a short summary of the verified margins.
@@ -309,6 +344,9 @@ write the final deliverables there. Do not trust either summary.
    hard safety, code and feasibility constraint in EVERY scenario or load case.
 {ARTIFACT_ROUND_TRIP}
 {GEOMETRY_AND_AUDIT}
+{SPATIAL_RULES}
+{REGISTER_RULES}
+{VISION_NOTE}
 4. Select the superior compliant candidate, or synthesize the best verified
    parts of both (e.g. stricter physics from one, tighter cost from the other).
    Build a unified `/tmp/spec_suite.py` for the selected design from the
