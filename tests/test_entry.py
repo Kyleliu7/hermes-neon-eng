@@ -1994,6 +1994,41 @@ class PromptsV12Test(unittest.TestCase):
     for banned in ("artifacts/", "artifacts" + chr(92), "dev grader", "dev-grader", "dev_grader", "hydrogen"):
       self.assertNotIn(banned, prompts.FINAL_CONSISTENCY.lower())
 
+  def test_v15_worker_phase_checks(self):
+    worker = " ".join(prompts.ENGINEERING_NOTES.split())
+    phase_one = worker.split("Phase 1 -")[1].split("Phase 2 -")[0]
+    phase_two = worker.split("Phase 2 -")[1].split("Phase 3 -")[0]
+    phase_four = worker.split("Phase 4 -")[1]
+    for phase, phrases in (
+        (phase_one, ("latest non-superseded authoritative revision", "raw source file",
+                     "checklist from the task instruction", "significant figures and units")),
+        (phase_two, ("distinct materials, lots or zones",
+                     "UNDETERMINED / HOLD pending required baseline testing")),
+        (phase_four, ("Check every required item against the task checklist",
+                      "exact source precision and units", "submitted design parameters",
+                      "settled and needs no ruling")),
+    ):
+      for phrase in phrases:
+        self.assertIn(phrase, phase)
+
+  def test_v15_worker_and_verifier_checks(self):
+    for role in ("worker", "verifier"):
+      text = " ".join(self.roles()[role].split())
+      for phrase in (
+          "mechanically recompute every headline output",
+          "directly from the submitted design parameters and assert exact agreement",
+          "Re-run any provided validation or clash checker",
+          "latest non-superseded authoritative revision", "inherited errors",
+          "against the raw source file", "Never transfer test limits or acceptance criteria",
+          "UNDETERMINED / HOLD pending required baseline testing",
+          "settled and needs no ruling or additional simulation or run",
+          "explicit negatives and scope boundaries",
+          "programmatically verify that the full extents of corridors, roads and utility runs",
+          "do not intersect building footprints, restricted zones or background obstacles",
+      ):
+        with self.subTest(role=role, phrase=phrase):
+          self.assertIn(phrase, text)
+
   def test_new_clauses_have_no_banned_references(self):
     text = "\n".join(self.roles().values()) + vision_mcp.GUIDE + vision_mcp.TOOLS[0]["description"]
     for word in ("artifacts/", "dev grader", "dev-grader", "dev_grader", "hydrogen"):
