@@ -210,7 +210,7 @@ def build_instruction(
   return f"{with_authority_map(notes, authority_map)}\n\n---\n\n{task_instruction}"
 
 
-def fix_instruction(defects: list[str]) -> str:
+def fix_instruction(defects: list[str], task: str = "") -> str:
   """Returns the one-shot repair request built from checker defects."""
   listing = "\n".join(f"- {d}" for d in defects)
   return (
@@ -220,6 +220,7 @@ def fix_instruction(defects: list[str]) -> str:
       " needed), keep every other constraint of the original task satisfied,"
       " confirm each file now opens correctly, then reply with a one-paragraph"
       " summary of what you fixed."
+      + ("\n\nOriginal task for reference:\n" + task if task else "")
   )
 
 

@@ -650,7 +650,7 @@ async def register_stage(session, target: str, phase: str) -> str:
 
 
 async def review_sources(session, relay, scratch, amap):
-  """Retain an independent copy for the verifier even if the worker edits /tmp."""
+  """Keep the preliminary checklist separate from the register generator."""
   if (os.environ.get("ENABLE_SOURCE_REVIEW", "1") != "1"
       or not source_review.requested(session.instruction)):
     return "", ""
@@ -674,10 +674,14 @@ async def review_sources(session, relay, scratch, amap):
     raw = await session.read_file(source_review.DRAFT)
     summary, ledger = source_review.reconcile(
         paths, raw, done.stopped or done.code != 0 or turn_failed(done, events))
-    await session.write_file(source_review.LEDGER, ledger)
+    # The draft is scratch created by this session. Don't leave its unvalidated
+    # content available as a shortcut for producing the submission.
+    await session.write_file(source_review.DRAFT, "")
+    if source_review.is_record_review(session.instruction):
+      await session.write_file(source_review.LEDGER, ledger)
     await session.log("source review: " + json.dumps(
         dict(summary, pending=len(summary["pending"]))))
-    return source_review.handoff(summary), ledger
+    return source_review.handoff(summary, session.instruction), ledger
   except Exception as exc:
     await session.log(f"source review unavailable: {type(exc).__name__}")
     return source_review.MANUAL, ""
@@ -710,10 +714,13 @@ async def solve(session: taskbridge.Session) -> str:
         await checks.snapshot_stubs(session)
       if amap:
         await session.log(f"prescan: authority map {len(amap)} chars")
-      ledger = ""
-      if full:
+      ledger, source_note = "", ""
+      memo_review = source_review.is_record_review(session.instruction)
+      if full and (memo_review or (os.environ.get("ENABLE_ENG_VERIFIER", "1") == "1"
+                                   and not tournament_enabled(session))):
         source_note, ledger = await review_sources(session, relay, pathlib.Path(scratch), amap)
-        amap += source_note
+        if memo_review:
+          amap += source_note
       enabled = full and os.environ.get("ENABLE_REGISTER_SCAN") == "1"
       registers = set(REGISTER_NAME.findall(session.instruction.lower())) if enabled else set()
       target = registers.pop() if len(registers) == 1 and session.workdir not in ("", "/") else ""
@@ -747,6 +754,8 @@ async def solve(session: taskbridge.Session) -> str:
         if target:
           amap += await register_stage(session, target, "review")
         if not judged:  # the tournament judge already audited the result
+          if not memo_review:
+            amap += source_note
           if ledger and not session.cancelled.is_set():
             try:
               await session.write_file(source_review.LEDGER, ledger)
@@ -1069,7 +1078,8 @@ async def repair(
     return before
   after = checks.GateOutcome()
   try:
-    fixed = await budget.run(session, relay, fix_home, prompts.fix_instruction(before.defects))
+    fixed = await budget.run(session, relay, fix_home,
+                             prompts.fix_instruction(before.defects, session.instruction))
     if fixed and enough(GATE_MIN_SEC):
       after = await checks.deterministic_gate(session, time.monotonic() - started)
   finally:
@@ -1173,7 +1183,8 @@ async def verify(
         await session.log("deliverable check after review: " + "; ".join(after.defects[:10]))
         defects = after.defects
         after = checks.GateOutcome()
-        cleaned = await budget.run(session, relay, home, prompts.fix_instruction(defects))
+        cleaned = await budget.run(session, relay, home,
+                                   prompts.fix_instruction(defects, session.instruction))
         after = (await checks.deterministic_gate(session, time.monotonic() - started)
                  if cleaned and remaining() > GATE_MIN_SEC and not session.cancelled.is_set()
                  else checks.GateOutcome())

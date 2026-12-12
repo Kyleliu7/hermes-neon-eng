@@ -354,6 +354,26 @@ class SourceReviewTest(unittest.TestCase):
 
 
 class OutputCoverageTest(unittest.TestCase):
+  def test_memo_directives_exclude_inputs_and_negatives(self):
+    for clause in ("Save the memo as", "Use the template and save the finished record as",
+                   "Save it as", "Put it in a Word note saved as", "Save as"):
+      task = ("Read /filesystem/attached.docx. Do not save it as /app/copy.docx. "
+              f"{clause} /filesystem/final.docx please. Verify the current revision.")
+      self.assertEqual(checks.required_outputs(task), ["/filesystem/final.docx"])
+      self.assertTrue(source_review.requested(task))
+    self.assertFalse(source_review.requested("Verify the attached /app/spec.docx."))
+    self.assertFalse(source_review.requested("Save it as /app/translation.docx."))
+
+  def test_decision_memo_handoff_does_not_invent_a_register(self):
+    task = "Issue an acceptance determination. Save the memo as /filesystem/report.docx."
+    note = source_review.instruction(task, "")
+    self.assertIn("inherited assumption", note)
+    summary, _ = source_review.reconcile(["a"], b"", False)
+    handoff = source_review.handoff(summary, task)
+    self.assertIn("conditional calculations", handoff)
+    self.assertNotIn("packaged register", handoff)
+    self.assertIn(task, prompts.fix_instruction(["missing"], task))
+
   def test_only_explicit_outputs(self):
     text = ("Read /app/source.pdf.\nDo not create /app/other.pdf\n"
             "Use the spec; write your deliverable to `/filesystem/project/output/submission.zip`.\n"
@@ -410,11 +430,22 @@ class GateTest(unittest.TestCase):
 
   def test_valid_files_pass(self):
     self.assertEqual(self.run_gate({
-        "a.xlsx": xlsx("1.5"), "b.docx": zipped(**{"word/document.xml": "<w/>"}),
+        "a.xlsx": xlsx("1.5"), "b.docx": zipped(**{
+            "word/document.xml": '<w:document xmlns:w="urn:w"><w:body><w:p><w:r>'
+            '<w:t>Result</w:t></w:r></w:p></w:body></w:document>'}),
         "c.pdf": b"%PDF-1.7 x", "solution.py": b"x = 1" + NL,
         "model.ifc": NL.join([b"ISO-10303-21;", b"DATA;", b"END-ISO-10303-21;"]),
         "submission.zip": zipped(**{"ok.py": "y = 2"}), ".hidden.py": b"((",
     }), [])
+
+  def test_word_body_must_have_content(self):
+    def doc(body):
+      return zipped(**{"word/document.xml": f"<document><body>{body}</body></document>"})
+    defects = self.run_gate({"blank.docx": doc("<p><t> </t></p>"),
+                             "bad.docx": doc("<p>"), "image.docx": doc("<drawing/>")})
+    self.assertEqual(len(defects), 2)
+    self.assertIn("body is blank", str(defects))
+    self.assertIn("is malformed", str(defects))
 
   def test_broken_files_are_reported(self):
     defects = NL.decode().join(self.run_gate({
@@ -636,13 +667,27 @@ class VerifierTest(ServeFlowTest):
       answer = self.run_flow(session, ["source summary", "worker", "VERDICT: FAIL", "fixed"])
     self.assertEqual(answer, "fixed")
     self.assertIn("independent source reviewer", self.runs[0])
-    for text in self.runs[1:]:
+    self.assertNotIn(source_review.LEDGER, self.runs[1])
+    for text in self.runs[2:]:
       self.assertIn(source_review.LEDGER, text)
       self.assertIn("1 sources pending", text)
     copies = [call.args[1] for call in session.write_file.await_args_list
               if call.args[0] == source_review.LEDGER]
-    self.assertEqual(len(copies), 2)
-    self.assertEqual(copies[0], copies[1])
+    self.assertEqual(len(copies), 1)
+    self.assertIn("Minimum height", copies[0])
+
+  def test_decision_memo_receives_scope_checks_before_work(self):
+    session = FakeSession()
+    session.instruction = "Make an acceptance determination. Save the memo as /filesystem/result.docx."
+    session.exec = mock.AsyncMock(return_value={"exit_code": 0, "output": '["spec.pdf"]'})
+    session.write_file = mock.AsyncMock()
+    session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
+    with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
+        checks, "snapshot_stubs", return_value=True):
+      self.run_flow(session, ["source summary", "worker", "VERDICT: PASS"])
+    for text in self.runs[1:]:
+      self.assertIn("conditional calculations", text)
+      self.assertNotIn("actual packaged register row", text)
 
   def test_source_review_skips_short_disabled_and_unrelated(self):
     session = FakeSession()

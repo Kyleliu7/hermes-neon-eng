@@ -38,17 +38,25 @@ handled by `taskbridge.py`.
   precision. The final reply includes dispositions, holds, verified numbers and
   margins, deliverable paths and source citations.
   Short `kit check` stages (< 900 s) skip the pre-scan, playbook, tournament, gate and verifier.
-- **Independent source review (v18):** Before design, a fresh Hermes session
+- **Independent source review:** Before design, a fresh Hermes session
   inventories and reads inputs for full tasks naming a register CSV/XLSX or
-  requesting a requirements, constraint or compliance register. It needs at
+  requesting a requirements, constraint or compliance register. It also reviews
+  explicit Word outputs for verification, acceptance and similar decisions.
+  For these, it checks whether assumptions and limits apply to the specific
+  location, entity and revision, then links the evidence to memo findings
+  without requiring a separate register. It needs at
   least 1,200 seconds left and a non-root work directory. This adds a model
   call stage. Set `ENABLE_SOURCE_REVIEW=0` to disable it. Defaults are 40 turns
   (`MAX_TURNS_SOURCES`) and the lesser of 300 seconds (`SOURCE_REVIEW_SEC`)
   or 12% of remaining time. The first 200 visible inputs are listed in
   `/tmp/review_sources.json`. The reviewer writes atomic obligations, evidence,
   exclusions and unresolved sources to `/tmp/source_review.jsonl`. The harness
-  checks record structure and source paths, marks incomplete work and writes
-  `/tmp/requirements_ledger.jsonl`. It restores that copy before peer review.
+  checks record structure and source paths and marks incomplete work. For
+  register tasks the checklist stays in memory until the worker finishes, then
+  the reviewer gets `/tmp/requirements_ledger.jsonl`. This avoids using draft
+  obligations as submission rows. This pass skips register tasks when peer
+  review is disabled or tournament mode is active. Decision memos get the
+  checklist before drafting and a fresh copy at peer review.
   The worker and reviewer must check the original documents and actual register.
   A valid record does not establish that its interpretation is correct.
   Missing or oversized drafts (>512 KiB) fall back to manual review.
@@ -72,7 +80,9 @@ handled by `taskbridge.py`.
   pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair
   turn with the exact defect list, then the gate re-runs. The gate prioritizes
   literal absolute file paths in explicit output directives. Missing required files
-  are defects. Zero nonempty files or skipped files due to scan limits are logged
+  are defects. The Word check parses the document body and flags malformed or
+  blank documents. Format repairs receive the original task alongside the defects.
+  Zero nonempty files or skipped files due to scan limits are logged
   as incomplete coverage. This cannot infer every deliverable from prose.
   Repairs roll back on new defect messages, lost checked paths or lost coverage.
 - **Verifier + repair loop:** on full tasks with > 600 s left (and `ENABLE_ENG_VERIFIER`

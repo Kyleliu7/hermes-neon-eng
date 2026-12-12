@@ -22,6 +22,7 @@ GATE_PATH = "/tmp/_deliverable_gate.py"
 
 GATE_SCRIPT = r'''
 import ast, hashlib, io, json, os, re, sys, time, zipfile
+import xml.etree.ElementTree as ET
 import importlib.util
 import math
 import statistics
@@ -81,6 +82,17 @@ def check(name, data, depth=0):
     elif ext == ".docx":
       if "word/document.xml" not in names or not z.read("word/document.xml").strip():
         bad.append("word/document.xml is missing or empty")
+      else:
+        try:
+          body = ET.fromstring(z.read("word/document.xml")).find("{*}body")
+          if body is None:
+            bad.append("Word document has no body")
+          elif not any((node.text or "").strip() for node in body.iterfind(".//{*}t")) and not any(
+              node.tag.rsplit("}", 1)[-1] in {"drawing", "pict", "object", "altChunk"}
+              for node in body.iter()):
+            bad.append("Word document body is blank")
+        except ET.ParseError:
+          bad.append("word/document.xml is malformed")
     elif depth < 2:
       for info in z.infolist():
         if not info.is_dir() and info.file_size <= MAX_BYTES:
@@ -364,11 +376,12 @@ def required_outputs(instruction: str) -> list[str]:
   """Only literal, affirmative output directives. No task IDs or grader data."""
   pattern = (
       r"(?im)(?:^|[.;:]\s+)\s*(?:[-*]\s+)?(?:please\s+)?"
-      r"(?:save|submit|write|create|deliver|output)\s+"
-      r"(?:(?:the |your )?(?:final |completed )?"
-      r"(?:file|report|answer|archive|deliverable)\s+)?"
+      r"(?:use (?:the |your )?template and save|put it in a (?:word )?(?:note|memo|report) saved"
+      r"|save|submit|write|create|deliver|output)\s+"
+      r"(?:(?:the |your )?(?:final |completed |finished )?"
+      r"(?:it|file|report|memo|record|note|answer|archive|deliverable)\s+)?"
       r"(?:(?:to|as|at|in)\s+)?[`\"']?"
-      r"(/(?:output|filesystem|app)/[\w./-]+\.\w+)[`\"']?\.?(?=\s*$)"
+      r"(/(?:output|filesystem|app)/[\w./-]+\.\w+)[`\"']?(?: please)?(?:\.(?=\s|$)|(?=[ \t]*$))"
   )
   return sorted({path for path in re.findall(pattern, instruction)
                  if ".." not in path.split("/")})[:50]
