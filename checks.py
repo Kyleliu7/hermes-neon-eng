@@ -372,19 +372,39 @@ class GateOutcome:
   complete: bool = True
 
 
+_OUTPUT_PATH = re.compile(
+    r"""(?<![\w:/])(?:(?P<quote>[`"'])(?P<quoted>/(?:output|filesystem|app)/[\w./ ()-]+\.\w+)(?P=quote)"""
+    r"""|(?P<plain>/(?:output|filesystem|app)/[\w./-]+\.\w+))(?=$|[\s.,;)])""")
+_OUTPUT_ACTION = re.compile(
+    r"(?i)^(?:[-*]\s+|\d+[.)]\s+)?(?:please\s+)?(?:you (?:must|should) )?"
+    r"(?:save|submit|write|create|deliver|output|export|produce|put|place|provide)\b")
+_NON_DIRECTIVE = re.compile(
+    r"(?i)\b(?:not|never|don't|avoid|optional|example|e\.g|unless|if|instead of|rather than)\b")
+
+
 def required_outputs(instruction: str) -> list[str]:
-  """Only literal, affirmative output directives. No task IDs or grader data."""
-  pattern = (
-      r"(?im)(?:^|[.;:]\s+)\s*(?:[-*]\s+)?(?:please\s+)?"
-      r"(?:use (?:the |your )?template and save|put it in a (?:word )?(?:note|memo|report) saved"
-      r"|save|submit|write|create|deliver|output)\s+"
-      r"(?:(?:the |your )?(?:final |completed |finished )?"
-      r"(?:it|file|report|memo|record|note|answer|archive|deliverable)\s+)?"
-      r"(?:(?:to|as|at|in)\s+)?[`\"']?"
-      r"(/(?:output|filesystem|app)/[\w./-]+\.\w+)[`\"']?(?: please)?(?:\.(?=\s|$)|(?=[ \t]*$))"
-  )
-  return sorted({path for path in re.findall(pattern, instruction)
-                 if ".." not in path.split("/")})[:50]
+  """Find explicit destinations without depending on deliverable names or types."""
+  paths = set()
+  for match in _OUTPUT_PATH.finditer(instruction):
+    path = match["plain"] or match["quoted"]
+    if any(part in ("", ".", "..") for part in path.split("/")[1:]):
+      continue
+    # Inspect only this sentence. A source path after "from" or "using"
+    # must never become a repair target. Allow compound imperatives.
+    prefix = instruction[max(0, match.start()-512):match.start()]
+    sentence = re.split(r"[;\n]|[.!?]\s+", prefix)[-1].strip()
+    if _NON_DIRECTIVE.search(sentence):
+      continue
+    clauses = re.split(r"(?i)\band\s+(?:then\s+)?", sentence)
+    action = _OUTPUT_ACTION.match(clauses[-1]) or _OUTPUT_ACTION.match(sentence)
+    if not action:
+      continue
+    tail = action.string[action.end():].strip()
+    if not tail or re.search(r"(?i)(?:^|\s)(?:as|to|at|in|into)\s*:?$|^:$", tail):
+      paths.add(path)
+    if len(paths) >= 50:
+      break
+  return sorted(paths)
 
 
 def parse_gate_output(output: str) -> GateOutcome:

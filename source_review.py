@@ -33,9 +33,9 @@ print(json.dumps(paths))
 
 
 def is_record_review(text):
-  """A requested decision memo needs applicability checks, not a new register."""
+  """Identify evidence-based decisions independently of file format."""
   return (not requests_register(text)
-          and any(path.lower().endswith(".docx") for path in checks.required_outputs(text))
+          and bool(checks.required_outputs(text))
           and bool(re.search(r"\b(?:verification|verify|acceptance|disposition|"
                              r"determination|compliance|approval)\b", text, re.I)))
 

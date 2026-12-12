@@ -354,6 +354,28 @@ class SourceReviewTest(unittest.TestCase):
 
 
 class OutputCoverageTest(unittest.TestCase):
+  def test_output_intent_independent_of_noun_and_format(self):
+    for ext in ("md", "csv", "pdf", "docx"):
+      path = f"/output/phase 2/decision.{ext}"
+      task = f"Check compliance. Consolidate the results and then export the inspection log to `{path}`."
+      self.assertEqual(checks.required_outputs(task), [path])
+      self.assertTrue(source_review.is_record_review(task))
+
+  def test_references_and_optional_files_are_never_required(self):
+    task = ("Read the input saved as /app/in.csv. Do not write to /output/copy.csv. "
+            "If requested, export to /output/optional.csv. "
+            "Generate a chart using /app/sample.csv. "
+            "Write the report from /app/source.csv to /output/report.md. "
+            "Save as /filesystem/../secret.txt. Save as /output/./ambiguous.txt.")
+    self.assertEqual(checks.required_outputs(task), ["/output/report.md"])
+
+  def test_register_precedence_on_mixed_deliverables(self):
+    task = ("Verify compliance. Submit the inspection report to /output/memo.docx. "
+            "Export the compliance register to /output/log.xlsx.")
+    self.assertEqual(checks.required_outputs(task), ["/output/log.xlsx", "/output/memo.docx"])
+    self.assertTrue(source_review.requests_register(task))
+    self.assertFalse(source_review.is_record_review(task))
+
   def test_memo_directives_exclude_inputs_and_negatives(self):
     for clause in ("Save the memo as", "Use the template and save the finished record as",
                    "Save it as", "Put it in a Word note saved as", "Save as"):

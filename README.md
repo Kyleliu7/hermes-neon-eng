@@ -41,9 +41,10 @@ handled by `taskbridge.py`.
 - **Independent source review:** Before design, a fresh Hermes session
   inventories and reads inputs for full tasks naming a register CSV/XLSX or
   requesting a requirements, constraint or compliance register. It also reviews
-  explicit Word outputs for verification, acceptance and similar decisions.
+  verification, acceptance and similar decisions with an explicit output path,
+  independently of the output format.
   For these, it checks whether assumptions and limits apply to the specific
-  location, entity and revision, then links the evidence to memo findings
+  location, entity and revision, then links the evidence to findings
   without requiring a separate register. It needs at
   least 1,200 seconds left and a non-root work directory. This adds a model
   call stage. Set `ENABLE_SOURCE_REVIEW=0` to disable it. Defaults are 40 turns
