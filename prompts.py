@@ -107,9 +107,7 @@ contact. Keep positive clearance margins (>= 5% or >= 50 mm where geometry
 allows) and apply the same clearance checks to optional or diagnostic elements.
 For routing, network or layout tasks, verify programmatically that each required
 network or service connects to its declared boundary/service-entry anchor and
-reaches all zones or units it must serve. For any 2D or 3D site or routing layout,
-programmatically verify that the full extents of corridors, roads and utility
-runs do not intersect building footprints, restricted zones or background obstacles."""
+reaches all zones or units it must serve."""
 
 SPATIAL_RULES = f"""3D / geometry discipline. Build a runnable end-to-end skeleton early (generator,
 saved artifact, independent reader, `/tmp/spec_suite.py`) before deep extraction,
@@ -135,25 +133,6 @@ records/IDs absent from project files, data not used, and who solely holds appro
 FINAL_CONSISTENCY = """Before packaging, verify every distinct entity/plant/zone/circuit individually passes all hard constraints; one passing entity never implies all pass.
 Cross-check every elevation, revision number, status and closing-section recommendation across the entire deliverable for self-contradiction."""
 
-REVISION_CHECKS = """Cite the latest non-superseded authoritative revision. Check
-for inherited errors: independently verify each prior-revision load, elevation,
-surcharge, capacity or test result against the raw source file before accepting
-it as verified or carried forward."""
-
-TEST_SCOPE = """Never transfer test limits or acceptance criteria between
-distinct materials, lots or zones. Mark untested items UNDETERMINED / HOLD
-pending required baseline testing."""
-
-FINAL_RECOMPUTE = """Before accepting any calculation, sizing or optimization
-deliverable, mechanically recompute every headline output (loads, capacities,
-forces, demands, totals and costs) directly from the submitted design parameters
-and assert exact agreement. Re-run any provided validation or clash checker."""
-
-EVIDENCE_CONCLUSIONS = """When source evidence resolves an item, state that it is
-settled and needs no ruling or additional simulation or run. State supported
-explicit negatives and scope boundaries, including absent rights, zero allowances,
-items unevaluable from available project files and required fixed assumptions."""
-
 FINAL_REPLY = """Make the final assistant message self-contained. Include final dispositions and
 any holds with release conditions, key verified numbers and margins, exact
 deliverable paths and exact source citations for the governing evidence."""
@@ -170,9 +149,6 @@ Phase 1 - Authority and spec-as-code. Read every input file that could matter
 (PDF, .xlsx, .docx, .eml, drawings/CAD, data). Use the Chronological Authority
 Map if given to trace revisions, and note file, sheet/page and date for each
 input number.
-{REVISION_CHECKS}
-Build a checklist from the task instruction before drafting. Preserve exact
-source precision, significant figures and units.
 {FORENSIC_AUDIT}
 {VISION_NOTE}
 Before designing, write an executable constraint suite `/tmp/spec_suite.py`
@@ -185,7 +161,6 @@ any stated cost/objective bound. Print one PASS/FAIL line per check and a final
 Phase 2 - Feasible first. Solve in Python (numpy, scipy, pandas; explicit
 units, no mental arithmetic). Include the model and sizing checks below in the
 suite.
-{TEST_SCOPE}
 {INFEASIBILITY_RULE}
 {ARTIFACT_ROUND_TRIP}
 {SPATIAL_RULES}
@@ -200,13 +175,9 @@ Phase 4 - Assemble and audit. Build the deliverables at their exact required
 paths (non-empty, valid format, no formula errors, no NaN/Inf), make numbers in
 BOM, tables and memos match the code outputs, and re-run `/tmp/spec_suite.py`
 one last time.
-Check every required item against the task checklist with exact source precision
-and units.
-{FINAL_RECOMPUTE}
 {GEOMETRY_AND_AUDIT}
 {REGISTER_RULES}
 {SCOPE_STATEMENTS}
-{EVIDENCE_CONCLUSIONS}
 {FINAL_CONSISTENCY}
 {FINAL_REPLY}
 """
@@ -264,8 +235,6 @@ summary and do not modify any deliverable.
    emails, .xlsx, .docx, drawings/CAD, data). Check the Chronological Authority
    Map (if given) for superseded revisions and missed requirements, edge-case
    scenarios or load cases.
-{REVISION_CHECKS}
-{TEST_SCOPE}
 {FORENSIC_AUDIT}
 2. Open the final saved deliverable files in /output and the working directory.
    Never use the worker's generator or `/tmp/spec_suite.py` as proof of correctness.
@@ -288,13 +257,11 @@ summary and do not modify any deliverable.
    - If required, reconcile register rows against the independent assertions.
 {REGISTER_CHECKS}
 {SPATIAL_CHECKS}
-{FINAL_RECOMPUTE}
 {INFEASIBILITY_RULE}
 Report any required model corrections and keep the verdict at FAIL until verified feasible.
 {_OPTIMIZATION_GUARDS.format(audit_path="/tmp/verify_audit.py")}
 {GEOMETRY_AND_AUDIT}
 {SCOPE_STATEMENTS}
-{EVIDENCE_CONCLUSIONS}
 {FINAL_CONSISTENCY}
 4. Report open HOLDs and use `VERDICT: FAIL` while any hold remains.
    Any unresolved `FAIL` line from an independent check requires `VERDICT: FAIL`.

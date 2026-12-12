@@ -41,14 +41,25 @@ handled by `taskbridge.py`.
 - **Deliverable gate:** on full tasks with > 180 s left, a zero-model-call script
   checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
   pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair
-  turn with the exact defect list, then the gate re-runs.
+  turn with the exact defect list, then the gate re-runs. The gate prioritizes
+  literal absolute file paths in explicit output directives. Missing required files
+  are defects. Zero nonempty files or skipped files due to scan limits are logged
+  as incomplete coverage. This cannot infer every deliverable from prose.
+  Repairs roll back on new defect messages, lost checked paths or lost coverage.
 - **Verifier + repair loop:** on full tasks with > 600 s left (and `ENABLE_ENG_VERIFIER`
   not `0`), a fresh-context Hermes peer reviewer re-reads the inputs, inspects the saved
   deliverables, runs an independent `/tmp/verify_audit.py` and ends with `VERDICT: PASS|FAIL`
   (time cap min(35% of remaining, 1800 s)). On `FAIL` with > 420 s left, one repair turn runs,
-  then the gate re-runs. Unparseable output counts as PASS; cancel aborts both. The verifier also reviews
+  then the gate re-runs. Explicit failure lines override a missing or contradictory
+  verdict. An inconclusive review is UNKNOWN and gets at most one more review
+  (120 s maximum, preserving 420 s for repair). The verifier also reviews
   `/tmp/spec_suite.py` for missing constraints; the repair turn must extend it and re-run it in full.
-- **Logging:** `serve.log` gets the pre-scan size, the verifier verdict and a truncated report,
+- **Stage timing:** The single worker gets at most 65% of remaining time on full
+  tasks with verification enabled. Each stage shares an absolute subprocess
+  deadline across retries. Setup, cleanup and gate calls take additional time.
+  The task deadline still applies. Short checks retain their original budget.
+- **Logging:** Each attempt emits a JSON stage record with elapsed time, remaining
+  time, event count, process status and failure flag. `serve.log` gets the pre-scan size, the verifier verdict and a truncated report,
   and `checks.py: checked N files, M defects` after each deliverable gate.
 - **Tournament:** The submission sets `TOURNAMENT_CANDIDATES=1` for a single candidate.
   With `TOURNAMENT_CANDIDATES=2`, full tasks with > 2400 s left run

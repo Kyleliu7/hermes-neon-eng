@@ -1432,6 +1432,7 @@ async def run_process(
     stdin: bytes | None = None,
     on_line: Any = None,
     stop_before_sec: float = 60,
+    deadline: float | None = None,
     log_prefix: str = "",
 ) -> Finished:
   """Runs an agent subprocess until exit, cancellation, or `stop_before_sec`.
@@ -1447,6 +1448,7 @@ async def run_process(
     cwd: Optional working directory for the subprocess.
     stdin: Optional bytes to write to the subprocess's standard input.
     on_line: Optional async callback `on_line(line_bytes)` for stdout lines.
+    deadline: Optional absolute monotonic stage deadline shared across retries.
     stop_before_sec: Seconds to reserve before the session deadline.
     log_prefix: Prefix prepended to stderr lines sent to the task log.
 
@@ -1493,14 +1495,16 @@ async def run_process(
   )
   left = session.time_left()
   run_for = time_share(left, stop_before_sec)
+  if deadline is not None:
+    available = max(0, deadline - time.monotonic())
+    run_for = available if run_for is None else min(run_for, available)
   stopped = False
   try:
     await asyncio.wait_for(asyncio.shield(proc.wait()), run_for)
   except asyncio.TimeoutError:
     stopped = True
     await session.log(
-        f"{log_prefix}stopped {max(left, 0) - run_for:.0f} s before the time"
-        " limit"
+        f"{log_prefix}stopped at process time limit after {run_for:.1f} s"
     )
   finally:
     await asyncio.shield(_stop(proc))

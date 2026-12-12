@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hermes harness for Gemini 4 Neon: one `hermes chat` process per task.
+"""Hermes harness for Gemini 4 Hydrogen: one `hermes chat` process per task.
 
 The `task_env` plugin runs Hermes's terminal (and so its file tools) in the task
 container through the local relay. The task's MCP servers are reached through
@@ -57,10 +57,9 @@ RETRY_BACKOFF_SEC = 1.5
 # a turn that failed on a rate limit or overload is run again after these pauses
 BACKOFF_ENV = "RATE_LIMIT_BACKOFF_SEC"
 BACKOFF_DEFAULT = (30.0, 60.0, 120.0)
-# a retried turn needs this much time after its pause; one that had nearly used
-# up its own cap still gets up to RETRY_CAP_FLOOR_SEC
+# A backoff must fit inside both the stage and session budgets.
 RETRY_MIN_SEC = 180
-RETRY_CAP_FLOOR_SEC = 300
+WORKER_SHARE = 0.65
 # deliverable check needs this much time left; a repair turn needs more
 GATE_MIN_SEC = 180
 FIX_MIN_SEC = 300
@@ -73,7 +72,7 @@ VERIFY_MAX_SEC = 1800
 REPORT_LOG_CHARS = 1500
 REPAIR_MIN_SEC = 420
 REPAIR_RESERVE_SEC = 180
-# Best-of-2 tournament. The submission manifest enables it for full tasks.
+# Best-of-2 tournament. The submission manifest disables it for full tasks.
 TOURNAMENT_ENV = "TOURNAMENT_CANDIDATES"
 TOURNAMENT_MIN_REMAINING_SEC = 2400
 TOURNAMENT_SHARE = 0.35
@@ -526,12 +525,15 @@ async def chat(
   ]
   delays, crashes = backoff_delays(), 0
   before = session.final_message
-  cap = cap_sec
   cap_end = None if cap_sec is None else time.monotonic() + cap_sec
   while True:
     left = session.time_left()
-    if left is not None and cap is not None:
-      left = min(left, cap)
+    attempt = time.monotonic()
+    if cap_end is not None:
+      available = cap_end - attempt
+      if available <= 0:
+        return taskbridge.Finished(-1, "", True), Events(session)
+      left = available if left is None else min(left, available)
     run_argv = argv + ([] if left is None else ["--run-budget", str(run_budget(left))])
     events = Events(session)
     done = await taskbridge.run_process(
@@ -541,27 +543,34 @@ async def chat(
         cwd=str(home),
         on_line=events.on_line,
         stop_before_sec=STOP_BEFORE_SEC,
+        deadline=cap_end,
         log_prefix="hermes: ",
     )
+    await session.log("stage " + json.dumps({
+        "stage": home.name, "elapsed_sec": round(time.monotonic() - attempt, 2),
+        "exit": done.code, "stopped": done.stopped, "failed": turn_failed(done, events),
+        "events": events.count, "left_sec": session.time_left(),
+    }))
     await report_usage(session, events)
     await log_failure(session, done, events)
     if checks.is_error_message(events.raw_answer or events.streamed):
       session.final_message = before
-    if session.cancelled.is_set():
+    if session.cancelled.is_set() or done.stopped:
       break
     if rate_limited(done, events):
       if not delays:
         break
       delay = delays.pop(0)
       remaining = session.time_left()
+      if cap_end is not None:
+        stage_left = cap_end - time.monotonic()
+        remaining = stage_left if remaining is None else min(remaining, stage_left)
       if remaining is not None and remaining <= delay + RETRY_MIN_SEC:
         await session.log("rate limited; too little time left to retry")
         break
       await session.log(f"rate limited; retrying in {delay:g} s")
       if not await backoff_wait(session, delay):
         break
-      if cap_end is not None:
-        cap = max(cap_end - time.monotonic(), min(cap_sec, RETRY_CAP_FLOOR_SEC))
     elif startup_crash(done, events) and crashes + 1 < STARTUP_ATTEMPTS:
       crashes += 1
       await session.log(f"hermes exited {done.code} at startup; retrying")
@@ -629,11 +638,16 @@ async def solve(session: taskbridge.Session) -> str:
       if outcome:
         done, events, judged = outcome
       else:
+        left = session.time_left()
+        cap = None
+        if full and left is not None and os.environ.get("ENABLE_ENG_VERIFIER", "1") == "1":
+          cap = left * WORKER_SHARE
         done, events = await chat(
             session,
             relay,
             home,
             prompts.build_instruction(session.instruction, timeout, amap),
+            cap_sec=cap,
         )
       if full:
         baseline = await repair(session, relay, home, started)
@@ -882,8 +896,12 @@ async def reject_repair(
     reason = "post-repair gate failed or could not run"
   elif before.checked_paths - after.checked_paths:
     reason = "previously checked non-empty files are missing from the gate"
+  elif before.complete and not after.complete:
+    reason = "gate coverage decreased"
   elif len(after.defects) > len(before.defects):
     reason = f"defects increased ({len(before.defects)} -> {len(after.defects)})"
+  elif set(after.defects) - set(before.defects):
+    reason = "new defect introduced"
   else:
     return after
   restored = await tournament.rollback_workspace(session, session.workdir)
@@ -983,6 +1001,18 @@ async def verify(
     return ""
   report = turn_summary(done, review)
   verdict, _ = checks.parse_verdict(report)
+  if verdict == "UNKNOWN" and not session.cancelled.is_set() and remaining() > REPAIR_MIN_SEC + 60:
+    await session.log("verifier verdict: UNKNOWN; requesting one clarification")
+    with keep_final(session):
+      retry, clarification = await chat(
+          session, relay, home,
+          prompts.verifier_instruction(session.instruction, summary, amap),
+          cap_sec=min(120, remaining() - REPAIR_MIN_SEC),
+      )
+    extra = turn_summary(retry, clarification)
+    if extra:
+      verdict, _ = checks.parse_verdict(extra)
+      report += "\n" + extra
   await session.log(f"verifier verdict: {verdict}")
   await session.log("verifier report: " + clip(report, REPORT_LOG_CHARS))
   if (

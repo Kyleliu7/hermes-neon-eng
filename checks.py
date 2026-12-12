@@ -247,13 +247,25 @@ if sys.argv[1] == "--ifc-geometry":
 
 workdir, elapsed = sys.argv[1], float(sys.argv[2])
 since = time.time() - elapsed - 5
+expected = json.loads(sys.argv[3]) if len(sys.argv) > 3 else []
 paths, seen = [], set()
+missing = []
+skipped = 0
+for name in expected:
+  if os.path.isfile(name):
+    paths.append(name)
+    seen.add(os.path.realpath(name))
+  else:
+    missing.append(f"{name}: required output missing")
 roots = [("/output", False)] + ([(workdir, True)] if workdir not in ("", "/") else [])
 for root, recent in roots:
   if os.path.isdir(root):
     for p in walk(root, recent):
       real = os.path.realpath(p)
-      if real not in seen and len(paths) < MAX_FILES:
+      if real not in seen:
+        if len(paths) >= MAX_FILES:
+          skipped += 1
+          continue
         seen.add(real)
         paths.append(p)
 try:
@@ -261,16 +273,19 @@ try:
     shipped = json.load(fh)
 except Exception:
   shipped = {}
-defects, ifc_paths, checked_paths = [], [], []
+defects, ifc_paths, checked_paths = missing, [], []
 for p in paths:
   try:
     size = os.path.getsize(p)
     if size > MAX_BYTES:
+      skipped += 1
       continue
     with open(p, "rb") as fh:
       raw = fh.read()
     if raw:
       checked_paths.append(p)
+    elif p in expected and os.path.splitext(p)[1].lower() not in KNOWN:
+      defects.append(f"{p}: is empty")
     msgs = check(p, raw)
     if p.lower().endswith(".py"):
       msgs += stub_defects(p, raw, shipped)
@@ -286,7 +301,7 @@ if ifc_paths and importlib.util.find_spec("ifcopenshell") is not None:
     if remaining <= 0:
       break
     defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC))]
-print(json.dumps({"checked": len(paths), "checked_paths": checked_paths, "defects": defects}))
+print(json.dumps({"checked": len(checked_paths), "complete": bool(checked_paths) and not skipped, "checked_paths": checked_paths, "defects": defects}))
 '''
 
 
@@ -342,6 +357,21 @@ class GateOutcome:
   checked_paths: set[str] = field(default_factory=set)
   defects: list[str] = field(default_factory=list)
   checked: int = 0
+  complete: bool = True
+
+
+def required_outputs(instruction: str) -> list[str]:
+  """Only literal, affirmative output directives. No task IDs or grader data."""
+  pattern = (
+      r"(?im)(?:^|[.;:]\s+)\s*(?:[-*]\s+)?(?:please\s+)?"
+      r"(?:save|submit|write|create|deliver|output)\s+"
+      r"(?:(?:the |your )?(?:final |completed )?"
+      r"(?:file|report|answer|archive|deliverable)\s+)?"
+      r"(?:(?:to|as|at|in)\s+)?[`\"']?"
+      r"(/(?:output|filesystem|app)/[\w./-]+\.\w+)[`\"']?\.?(?=\s*$)"
+  )
+  return sorted({path for path in re.findall(pattern, instruction)
+                 if ".." not in path.split("/")})[:50]
 
 
 def parse_gate_output(output: str) -> GateOutcome:
@@ -355,7 +385,8 @@ def parse_gate_output(output: str) -> GateOutcome:
         if (type(count) is int and isinstance(paths, list)
             and len(paths) <= count and all(isinstance(p, str) and p for p in paths)
             and isinstance(defects, list) and all(isinstance(d, str) for d in defects)):
-          return GateOutcome(True, set(paths), [d[:500] for d in defects], count)
+          return GateOutcome(True, set(paths), [d[:500] for d in defects], count,
+                             count > 0 and payload.get("complete", True) is True)
       except (ValueError, KeyError, TypeError):
         pass
       break
@@ -366,10 +397,11 @@ async def deterministic_gate(session, elapsed_sec: float) -> GateOutcome:
   """Checks deliverables in the task container and reports execution failures."""
   outcome = GateOutcome()
   try:
+    expected = required_outputs(getattr(session, "instruction", ""))
     await session.write_file(GATE_PATH, GATE_SCRIPT)
     result = await session.exec(
         f"python3 {GATE_PATH} {shlex.quote(session.workdir)}"
-        f" {max(elapsed_sec, 0):.0f}",
+        f" {max(elapsed_sec, 0):.0f} {shlex.quote(json.dumps(expected))}",
         120,
     )
     if (result.get("exit_code") == 0
@@ -380,6 +412,8 @@ async def deterministic_gate(session, elapsed_sec: float) -> GateOutcome:
   try:
     summary = (f"checked {outcome.checked} files, {len(outcome.defects)} defects"
                if outcome.ok else "deliverable gate failed")
+    if outcome.ok and not outcome.complete:
+      summary += " (incomplete coverage)"
     await session.log(f"checks.py: {summary}")
   except Exception:  # pylint: disable=broad-exception-caught
     pass
@@ -458,18 +492,16 @@ _FAILURE_LINE = re.compile(
 _NEGATED_FAILURE = re.compile(r"\b(?:0|no|without)\s+[*_]*$", re.I)
 
 
-def parse_verdict(text: str, default: str = "PASS") -> tuple[str, str]:
+def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
   """Parses the last `VERDICT: PASS|FAIL` line of a peer review.
 
   Returns:
     `(verdict, details)` where details is the text after the verdict line.
     An explicit PASS with a standalone defect line returns FAIL and those lines.
-    Without any verdict line the verdict is `default`.
+    Without a verdict or a defect line the verdict is `default`.
   """
   matches = list(_VERDICT.finditer(text or ""))
-  if not matches:
-    return default, ""
-  if matches[-1].group(1).upper() == "FAIL":
+  if matches and matches[-1].group(1).upper() == "FAIL":
     return "FAIL", text[matches[-1].end():].strip()
   defects = []
   for line in text.splitlines():
@@ -478,4 +510,4 @@ def parse_verdict(text: str, default: str = "PASS") -> tuple[str, str]:
       defects.append(line.strip())
   if defects:
     return "FAIL", "\n".join(defects)
-  return "PASS", ""
+  return ("PASS" if matches else default), ""

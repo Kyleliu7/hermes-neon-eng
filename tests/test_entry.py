@@ -253,6 +253,35 @@ def create_shape(settings, product, body):
 '''
 
 
+class OutputCoverageTest(unittest.TestCase):
+  def test_only_explicit_outputs(self):
+    text = ("Read /app/source.pdf.\nDo not create /app/other.pdf\n"
+            "Use the spec; write your deliverable to `/filesystem/project/output/submission.zip`.\n"
+            "Save as /output/results.csv\nSave /app/../secret.txt")
+    self.assertEqual(checks.required_outputs(text),
+                     ["/filesystem/project/output/submission.zip", "/output/results.csv"])
+
+  def test_missing_and_oversize_are_not_clean(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      work = root / "work"
+      work.mkdir()
+      script = root / "gate.py"
+      script.write_text(checks.GATE_SCRIPT.replace("300, 100 * 1024 * 1024", "300, 2")
+                        .replace('"/output"', repr(str(work))), encoding="utf-8")
+      def gate():
+        return checks.parse_gate_output(subprocess.check_output(
+            [sys.executable, str(script), str(work), "100", json.dumps([str(work / "target.csv")])],
+            text=True, timeout=10))
+      missing = gate()
+      self.assertFalse(missing.complete)
+      self.assertIn("required output missing", missing.defects[0])
+      (work / "target.csv").write_bytes(b"123")
+      self.assertFalse(gate().complete)
+      (work / "target.csv").write_bytes(b"1")
+      self.assertTrue(gate().complete)
+
+
 class GateTest(unittest.TestCase):
 
   def run_gate(self, files, *, geometry=False, script_text=checks.GATE_SCRIPT):
@@ -496,11 +525,32 @@ class VerifierTest(ServeFlowTest):
     self.codes = [(0, 1)] * 5
     return asyncio.run(serve.solve(session))
 
+  def test_missing_verdict_retries_once_and_can_repair(self):
+    session = FakeSession()
+    answer = self.run_flow(session, ["worker", "incomplete", "FAIL: totals differ", "fixed"])
+    self.assertEqual(answer, "fixed")
+    self.assertEqual(len(self.runs), 4)
+    self.assertIn("verifier verdict: FAIL", session.logs)
+
+  def test_stage_deadlines_and_telemetry(self):
+    original = serve.taskbridge.run_process
+    deadlines = []
+    async def process(*args, **kwargs):
+      deadlines.append(kwargs["deadline"] - serve.time.monotonic())
+      return await original(*args, **kwargs)
+    session = FakeSession()
+    with mock.patch.object(serve.taskbridge, "run_process", process):
+      self.run_flow(session, ["worker", "VERDICT: PASS"])
+    self.assertAlmostEqual(deadlines[0], 1950, delta=2)
+    self.assertAlmostEqual(deadlines[1], 1050, delta=2)
+    stages = [json.loads(x[6:]) for x in session.logs if x.startswith("stage ")]
+    self.assertEqual([x["stage"] for x in stages], ["worker", "verifier"])
+
   def test_parse_verdict(self):
     self.assertEqual(checks.parse_verdict("x\nVERDICT: PASS"), ("PASS", ""))
     self.assertEqual(checks.parse_verdict("verdict: fail\n1. bad"), ("FAIL", "1. bad"))
-    self.assertEqual(checks.parse_verdict("no verdict here"), ("PASS", ""))
-    self.assertEqual(checks.parse_verdict(""), ("PASS", ""))
+    self.assertEqual(checks.parse_verdict("no verdict here"), ("UNKNOWN", ""))
+    self.assertEqual(checks.parse_verdict(""), ("UNKNOWN", ""))
 
   def test_parse_verdict_with_defects_and_failure_summaries(self):
     for defect in ("FAIL: wrong total", "[FAIL] row C", "- FAIL: delay mismatch",
@@ -928,7 +978,8 @@ class TournamentFlowTest(ServeFlowTest):
   def test_default_is_v4(self):
     session, answer = self.flow(n=1)
     self.assertEqual(self.calls, [])
-    self.assertEqual(len(self.runs), 2)  # worker + verifier (v4)
+    self.assertEqual(len(self.runs), 3)  # worker + malformed review + one retry
+    self.assertIn("verifier verdict: UNKNOWN", session.logs)
     self.assertNotIn("CANDIDATE 1", self.runs[0])
     self.assertFalse(any(l.startswith("tournament") for l in session.logs))
 
@@ -1860,6 +1911,13 @@ class GuardedRepairTest(ServeFlowTest):
       self.run_solve(FakeSession(), [["a: bad"]])
     self.assertEqual(len(self.runs), 1)
 
+  def test_replacing_or_hiding_a_defect_rolls_back(self):
+    for after in (checks.GateOutcome(True, defects=["b.xlsx: corrupt"]),
+                  checks.GateOutcome(True, complete=False)):
+      self.calls.clear()
+      self.run_solve(FakeSession(), [["a.xlsx: formula error"], after])
+      self.assertEqual(self.calls, ["save", "rollback"])
+
   def test_worse_repair_is_rolled_back(self):
     s = FakeSession()
     self.run_solve(s, [["a: bad"], ["a: bad", "b: new"]])
@@ -1993,41 +2051,6 @@ class PromptsV12Test(unittest.TestCase):
       self.assertIn(phrase, prompts.FINAL_CONSISTENCY)
     for banned in ("artifacts/", "artifacts" + chr(92), "dev grader", "dev-grader", "dev_grader", "hydrogen"):
       self.assertNotIn(banned, prompts.FINAL_CONSISTENCY.lower())
-
-  def test_v15_worker_phase_checks(self):
-    worker = " ".join(prompts.ENGINEERING_NOTES.split())
-    phase_one = worker.split("Phase 1 -")[1].split("Phase 2 -")[0]
-    phase_two = worker.split("Phase 2 -")[1].split("Phase 3 -")[0]
-    phase_four = worker.split("Phase 4 -")[1]
-    for phase, phrases in (
-        (phase_one, ("latest non-superseded authoritative revision", "raw source file",
-                     "checklist from the task instruction", "significant figures and units")),
-        (phase_two, ("distinct materials, lots or zones",
-                     "UNDETERMINED / HOLD pending required baseline testing")),
-        (phase_four, ("Check every required item against the task checklist",
-                      "exact source precision and units", "submitted design parameters",
-                      "settled and needs no ruling")),
-    ):
-      for phrase in phrases:
-        self.assertIn(phrase, phase)
-
-  def test_v15_worker_and_verifier_checks(self):
-    for role in ("worker", "verifier"):
-      text = " ".join(self.roles()[role].split())
-      for phrase in (
-          "mechanically recompute every headline output",
-          "directly from the submitted design parameters and assert exact agreement",
-          "Re-run any provided validation or clash checker",
-          "latest non-superseded authoritative revision", "inherited errors",
-          "against the raw source file", "Never transfer test limits or acceptance criteria",
-          "UNDETERMINED / HOLD pending required baseline testing",
-          "settled and needs no ruling or additional simulation or run",
-          "explicit negatives and scope boundaries",
-          "programmatically verify that the full extents of corridors, roads and utility runs",
-          "do not intersect building footprints, restricted zones or background obstacles",
-      ):
-        with self.subTest(role=role, phrase=phrase):
-          self.assertIn(phrase, text)
 
   def test_new_clauses_have_no_banned_references(self):
     text = "\n".join(self.roles().values()) + vision_mcp.GUIDE + vision_mcp.TOOLS[0]["description"]
