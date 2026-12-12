@@ -25,6 +25,7 @@ os.environ.update(
 
 import checks  # noqa: E402
 import prescan  # noqa: E402
+import register_scan  # noqa: E402
 import prompts  # noqa: E402
 import serve  # noqa: E402
 import tournament  # noqa: E402
@@ -252,6 +253,48 @@ def create_shape(settings, product, body):
     return SimpleNamespace(geometry=SimpleNamespace(verts=verts))
 '''
 
+
+class RegisterScanTest(unittest.TestCase):
+
+  def test_saved_archive_scoped_to_document_section_and_revision(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      index, gaps = root / "index", root / "gaps"
+      for name in ("ABC-2_current.txt", "DEF-3_superseded.txt"):
+        (root / name).write_text("2. Loads\nSpacing shall not exceed 12 inches.")
+      (root / "library").mkdir()
+      (root / "library" / "ref.txt").write_text("Must request copyright permission.")
+      info = register_scan.extract(root, index)
+      self.assertGreaterEqual(info["candidates"], 3)
+      target = "constraint_register.csv"
+      archive = root / "submission.zip"
+      for section, expected in (("Sec.20", 1), ("Sec.2", 0)):
+        with zipfile.ZipFile(archive, "w") as z:
+          z.writestr(target, f"document,clause,requirement\nABC-2,{section},Spacing limit")
+        result = register_scan.review(root, target, [str(archive)], index, gaps)
+        self.assertEqual(result["possible_gaps"], expected)
+        self.assertNotIn("superseded.txt", gaps.read_text())
+      self.assertNotIn("possible_gaps", register_scan.review(root, "absent.csv", [str(archive)], index, gaps))
+
+  def test_unreadable_and_truncated_are_visible(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      (root / "bad.docx").write_bytes(b"broken")
+      (root / "spec.txt").write_text("Load capacity must be stated.\n" * 40)
+      index = root / "index"
+      r = register_scan.extract(root, index)
+      self.assertEqual(r["flagged"], 2)
+      self.assertEqual(r["candidates"], register_scan.MAX_PER_SOURCE)
+      self.assertIn("unreadable", index.read_text())
+      self.assertIn("clause limit", index.read_text())
+
+  def test_no_clean_result_for_unknown_schema(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = pathlib.Path(d)
+      p = root / "register.csv"
+      p.write_text("foo,bar\na,b")
+      result = register_scan.review(root, p.name, [str(p)])
+      self.assertIn("unreadable", result["status"])
 
 class OutputCoverageTest(unittest.TestCase):
   def test_only_explicit_outputs(self):
@@ -545,6 +588,29 @@ class VerifierTest(ServeFlowTest):
     self.assertAlmostEqual(deadlines[1], 1050, delta=2)
     stages = [json.loads(x[6:]) for x in session.logs if x.startswith("stage ")]
     self.assertEqual([x["stage"] for x in stages], ["worker", "verifier"])
+
+  def test_register_stage_wiring(self):
+    session = FakeSession()
+    session.instruction = "Write /output/constraint_register.csv"
+    session.write_file = mock.AsyncMock()
+    session.exec = mock.AsyncMock(return_value={
+        "exit_code": 0, "output": '{"status":"reviewed","possible_gaps":4}'})
+    with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
+        checks, "snapshot_stubs", return_value=True):
+      self.run_flow(session, ["worker", "VERDICT: FAIL", "repaired"])
+    self.assertIn("source_clauses.jsonl", self.runs[0])
+    self.assertNotIn("register_gaps.jsonl", self.runs[0])
+    for text in self.runs[1:]:
+      self.assertIn("4 possible citation gaps", text)
+    self.assertTrue(any(x.startswith("register final:") for x in session.logs))
+
+  def test_failed_register_preflight_is_advisory(self):
+    session = FakeSession()
+    session.instruction = "Write /output/register.xlsx"
+    session.write_file = mock.AsyncMock(side_effect=OSError())
+    answer = self.run_flow(session, ["worker", "VERDICT: PASS"])
+    self.assertEqual(answer, "worker")
+    self.assertIn("Review source coverage manually", self.runs[0])
 
   def test_parse_verdict(self):
     self.assertEqual(checks.parse_verdict("x\nVERDICT: PASS"), ("PASS", ""))

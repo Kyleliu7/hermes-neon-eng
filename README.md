@@ -38,6 +38,19 @@ handled by `taskbridge.py`.
   precision. The final reply includes dispositions, holds, verified numbers and
   margins, deliverable paths and source citations.
   Short `kit check` stages (< 900 s) skip the pre-scan, playbook, tournament, gate and verifier.
+- **Register review (v17):** Full tasks naming one register CSV or XLSX get a
+  source scan before design. Set `ENABLE_REGISTER_SCAN=0` to disable it.
+  The task-side scanner writes source excerpts and scan warnings to
+  `/tmp/source_clauses.jsonl`. It samples up to 80 files, 20 pages per PDF,
+  30 excerpts per source and 320 overall. Each invocation has a 35 s timeout.
+  PDF and Excel extraction use PyMuPDF and openpyxl when available in the task.
+  Before independent review, the scanner reads the actual register (including
+  inside the specified ZIP) and compares document and clause citations and
+  overlapping terms. The reviewer checks `/tmp/register_gaps.jsonl` against
+  original sources. The check repeats after a revised answer. Counts are
+  heuristic leads, not grading estimates. Only Document/Clause headers are
+  recognized. Review library references, dates, numeric values, unsupported
+  formats and scope independently. Scan failure leaves manual review enabled.
 - **Deliverable gate:** on full tasks with > 180 s left, a zero-model-call script
   checks `/output` and recently changed files (zip, xlsx errors and NaN/Inf, docx,
   pdf, py, ifc). On critical defects with > 300 s left, Hermes gets one repair

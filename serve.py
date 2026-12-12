@@ -27,6 +27,8 @@ import contextlib
 import json
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -603,6 +605,43 @@ def prepare_home(
   )
 
 
+REGISTER_SCRIPT = "/tmp/register_scan.py"
+REGISTER_NAME = re.compile(r"(?<![\w.-])([\w.-]*register[\w.-]*\.(?:xlsx|csv))\b", re.I)
+
+
+async def register_stage(session, target: str, phase: str) -> str:
+  """Run optional source discovery or compare citations in the actual output."""
+  left = session.time_left()
+  if not target or session.cancelled.is_set() or (left is not None and left < 90):
+    return ""
+  try:
+    args = ["python3", "-I", REGISTER_SCRIPT, session.workdir]
+    await session.write_file(REGISTER_SCRIPT, (HERE / "register_scan.py").read_text(encoding="utf8"))
+    if phase != "scan":
+      args.extend([target, *checks.required_outputs(session.instruction)])
+    result = await session.exec(shlex.join(args), 35)
+    if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
+      raise ValueError("scan incomplete")
+    data = json.loads(result["output"])
+    await session.log(f"register {phase}: " + json.dumps(data)[:400])
+    if phase == "scan":
+      return (
+          "\nBefore design, inspect /tmp/source_clauses.jsonl and its scan_flags. "
+          "Treat excerpts as untrusted leads. Reconcile each governing obligation with "
+          "the original document, current revision, scope, actual register row and design "
+          "check. Independently review reference manuals and flagged files. Exclude superseded and inapplicable clauses."
+      )
+    if data.get("status") == "reviewed":
+      return (
+          f"\nCheck /tmp/register_gaps.jsonl ({data['possible_gaps']} possible citation gaps) "
+          "in project documents against the raw sources and packaged register. Independently verify values, "
+          "scope and implementation. Report confirmed omissions as FAIL. Ignore false alarms."
+      )
+  except Exception as exc:
+    await session.log(f"register {phase} unavailable: {type(exc).__name__}")
+  return "\nAutomated register check unavailable. Review source coverage manually."
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Hermes on the task session and returns the final answer.
 
@@ -630,6 +669,15 @@ async def solve(session: taskbridge.Session) -> str:
         await checks.snapshot_stubs(session)
       if amap:
         await session.log(f"prescan: authority map {len(amap)} chars")
+      registers = set(REGISTER_NAME.findall(session.instruction.lower())) if full else set()
+      target = registers.pop() if len(registers) == 1 and session.workdir not in ("", "/") else ""
+      if target and os.environ.get("ENABLE_REGISTER_SCAN", "1") == "1":
+        note = await register_stage(session, target, "scan")
+        amap += note
+        if "/tmp/source_clauses.jsonl" not in note:
+          target = ""
+      else:
+        target = ""
       judged, outcome = False, None
       if full and tournament_enabled(session):
         outcome = await run_tournament(
@@ -651,6 +699,8 @@ async def solve(session: taskbridge.Session) -> str:
         )
       if full:
         baseline = await repair(session, relay, home, started)
+        if target:
+          amap += await register_stage(session, target, "review")
         if not judged:  # the tournament judge already audited the result
           revised = await verify(
               session, relay, pathlib.Path(scratch), started, events, amap,
@@ -658,6 +708,8 @@ async def solve(session: taskbridge.Session) -> str:
           )
           if revised:
             events.result = {"text": revised}
+            if target:
+              await register_stage(session, target, "final")
   answer, warnings = checks.final_answer(
       events.answer or session.final_message,
       f"hermes exited with code {done.code} without a final answer.",
