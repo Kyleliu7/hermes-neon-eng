@@ -589,6 +589,15 @@ class VerifierTest(ServeFlowTest):
     stages = [json.loads(x[6:]) for x in session.logs if x.startswith("stage ")]
     self.assertEqual([x["stage"] for x in stages], ["worker", "verifier"])
 
+  @mock.patch.dict(os.environ, ENABLE_REGISTER_SCAN="")
+  def test_register_scan_defaults_off(self):
+    session = FakeSession()
+    session.instruction = "Write /output/register.xlsx"
+    with mock.patch.object(serve, "register_stage") as stage:
+      self.run_flow(session, ["worker", "VERDICT: PASS"])
+      stage.assert_not_called()
+
+  @mock.patch.dict(os.environ, ENABLE_REGISTER_SCAN="1")
   def test_register_stage_wiring(self):
     session = FakeSession()
     session.instruction = "Write /output/constraint_register.csv"
@@ -605,6 +614,7 @@ class VerifierTest(ServeFlowTest):
       self.assertIn("4 possible citation gaps", text)
     self.assertTrue(any(x.startswith("register final:") for x in session.logs))
 
+  @mock.patch.dict(os.environ, ENABLE_REGISTER_SCAN="1")
   def test_failed_register_preflight_is_advisory(self):
     session = FakeSession()
     session.instruction = "Write /output/register.xlsx"

@@ -39,7 +39,9 @@ handled by `taskbridge.py`.
   margins, deliverable paths and source citations.
   Short `kit check` stages (< 900 s) skip the pre-scan, playbook, tournament, gate and verifier.
 - **Register review (v17):** Full tasks naming one register CSV or XLSX get a
-  source scan before design. Set `ENABLE_REGISTER_SCAN=0` to disable it.
+  source scan before design only when `ENABLE_REGISTER_SCAN=1`. Disabled by
+  default. In one seismic run, zero remaining hints coincided with 23 missed
+  requirements. Never interpret a clean scan as proof of register completeness.
   The task-side scanner writes source excerpts and scan warnings to
   `/tmp/source_clauses.jsonl`. It samples up to 80 files, 20 pages per PDF,
   30 excerpts per source and 320 overall. Each invocation has a 35 s timeout.

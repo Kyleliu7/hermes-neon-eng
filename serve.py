@@ -639,7 +639,8 @@ async def register_stage(session, target: str, phase: str) -> str:
       return (
           f"\nCheck /tmp/register_gaps.jsonl ({data['possible_gaps']} possible citation gaps) "
           "in project documents against the raw sources and packaged register. Independently verify values, "
-          "scope and implementation. Report confirmed omissions as FAIL. Ignore false alarms."
+          "scope and implementation. Even zero hints cannot establish completeness. "
+          "Report confirmed omissions as FAIL. Ignore false alarms."
       )
   except Exception as exc:
     await session.log(f"register {phase} unavailable: {type(exc).__name__}")
@@ -673,15 +674,14 @@ async def solve(session: taskbridge.Session) -> str:
         await checks.snapshot_stubs(session)
       if amap:
         await session.log(f"prescan: authority map {len(amap)} chars")
-      registers = set(REGISTER_NAME.findall(session.instruction.lower())) if full else set()
+      enabled = full and os.environ.get("ENABLE_REGISTER_SCAN") == "1"
+      registers = set(REGISTER_NAME.findall(session.instruction.lower())) if enabled else set()
       target = registers.pop() if len(registers) == 1 and session.workdir not in ("", "/") else ""
-      if target and os.environ.get("ENABLE_REGISTER_SCAN", "1") == "1":
+      if target:
         note = await register_stage(session, target, "scan")
         amap += note
         if "/tmp/source_clauses.jsonl" not in note:
           target = ""
-      else:
-        target = ""
       judged, outcome = False, None
       if full and tournament_enabled(session):
         outcome = await run_tournament(
