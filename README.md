@@ -38,6 +38,20 @@ handled by `taskbridge.py`.
   precision. The final reply includes dispositions, holds, verified numbers and
   margins, deliverable paths and source citations.
   Short `kit check` stages (< 900 s) skip the pre-scan, playbook, tournament, gate and verifier.
+- **Independent source review (v18):** Before design, a fresh Hermes session
+  inventories and reads inputs for full tasks naming a register CSV/XLSX or
+  requesting a requirements, constraint or compliance register. It needs at
+  least 1,200 seconds left and a non-root work directory. This adds a model
+  call stage. Set `ENABLE_SOURCE_REVIEW=0` to disable it. Defaults are 40 turns
+  (`MAX_TURNS_SOURCES`) and the lesser of 300 seconds (`SOURCE_REVIEW_SEC`)
+  or 12% of remaining time. The first 200 visible inputs are listed in
+  `/tmp/review_sources.json`. The reviewer writes atomic obligations, evidence,
+  exclusions and unresolved sources to `/tmp/source_review.jsonl`. The harness
+  checks record structure and source paths, marks incomplete work and writes
+  `/tmp/requirements_ledger.jsonl`. It restores that copy before peer review.
+  The worker and reviewer must check the original documents and actual register.
+  A valid record does not establish that its interpretation is correct.
+  Missing or oversized drafts (>512 KiB) fall back to manual review.
 - **Register review (v17):** Full tasks naming one register CSV or XLSX get a
   source scan before design only when `ENABLE_REGISTER_SCAN=1`. Disabled by
   default. In one seismic run, zero remaining hints coincided with 23 missed
@@ -69,6 +83,13 @@ handled by `taskbridge.py`.
   verdict. An inconclusive review is UNKNOWN and gets at most one more review
   (120 s maximum, preserving 420 s for repair). The verifier also reviews
   `/tmp/spec_suite.py` for missing constraints; the repair turn must extend it and re-run it in full.
+- **Repair budget (v18):** The initial format fix, reviewer-requested repair and
+  follow-up format fix share 600 seconds of model time per task
+  (`REPAIR_BUDGET_SEC`, positive seconds), including retry waits. Verification,
+  file checks and checkpoints are separate. Repair chats reserve 180 seconds
+  for the final gate and recovery. A stopped, failed or answerless repair
+  triggers rollback even when a partial answer was streamed. An external
+  process kill can still interrupt cleanup.
 - **Stage timing:** The single worker gets at most 65% of remaining time on full
   tasks with verification enabled. Each stage shares an absolute subprocess
   deadline across retries. Setup, cleanup and gate calls take additional time.

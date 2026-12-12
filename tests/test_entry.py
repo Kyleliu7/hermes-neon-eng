@@ -28,6 +28,7 @@ import prescan  # noqa: E402
 import register_scan  # noqa: E402
 import prompts  # noqa: E402
 import serve  # noqa: E402
+import source_review  # noqa: E402
 import tournament  # noqa: E402
 import vision_mcp  # noqa: E402
 
@@ -295,6 +296,62 @@ class RegisterScanTest(unittest.TestCase):
       p.write_text("foo,bar\na,b")
       result = register_scan.review(root, p.name, [str(p)])
       self.assertIn("unreadable", result["status"])
+
+class SourceReviewTest(unittest.TestCase):
+  row = {"source": "spec.pdf", "status": "governing", "scope": "north",
+         "clause": "section 2", "requirement": "Minimum height",
+         "value": "10 m", "evidence": "At least 10 m"}
+
+  def test_missing_invalid_and_unresolved_sources_stay_pending(self):
+    rows = [self.row, dict(self.row, source="invented.pdf"),
+            dict(self.row, value=""), {"source": "spec.pdf", "status": "done"},
+            {"source": "old.pdf", "status": "excluded", "reason": "replaced by spec.pdf"},
+            {"source": "old.pdf", "status": "done"},
+            {"source": "scan.pdf", "status": "unresolved", "reason": "illegible"},
+            {"source": "scan.pdf", "status": "done"}]
+    data = ("\n".join(map(json.dumps, rows)) + "\n{").encode()
+    summary, text = source_review.reconcile(
+        ["spec.pdf", "old.pdf", "scan.pdf", "missing.pdf"], data, True)
+    self.assertEqual(summary["pending"], ["missing.pdf", "scan.pdf"])
+    self.assertEqual((summary["invalid"], summary["obligations"]), (3, 1))
+    self.assertNotIn("invented.pdf", text)
+    self.assertIn("partial", source_review.handoff(summary))
+
+  def test_missing_completion_and_limit_are_flagged(self):
+    paths = ["spec.pdf"] + [str(i) for i in range(200)]
+    summary, _ = source_review.reconcile(paths, json.dumps(self.row).encode(), False)
+    self.assertTrue(summary["truncated"])
+    self.assertIn("spec.pdf", summary["pending"])
+    with self.assertRaises(ValueError):
+      source_review.reconcile(paths, b"x" * (source_review.MAX_BYTES + 1), False)
+
+  def test_shared_budget_accounts_for_elapsed_and_reserves_gate(self):
+    session = FakeSession(left=500)
+    caps = []
+    clock = [0.]
+    async def chat(*args, cap_sec):
+      caps.append(cap_sec)
+      clock[0] += 300
+      return serve.taskbridge.Finished(0, ""), types.SimpleNamespace(
+          raw_answer="done", answer="done", streamed="")
+    async def run():
+      budget = serve.RepairBudget()
+      for _ in range(3):
+        await budget.run(session, None, None, "repair")
+      self.assertEqual(budget.left, 0)
+    with mock.patch.object(serve, "chat", chat), mock.patch.object(
+        serve, "time", types.SimpleNamespace(monotonic=lambda: clock[0])), mock.patch.dict(
+        os.environ, REPAIR_BUDGET_SEC="550"):
+      asyncio.run(run())
+    self.assertEqual(caps, [320, 250])
+
+  def test_cancelled_turn_never_starts(self):
+    session = FakeSession()
+    session.cancelled.set()
+    with mock.patch.object(serve, "chat") as chat:
+      asyncio.run(serve.RepairBudget().run(session, None, None, "repair"))
+      chat.assert_not_called()
+
 
 class OutputCoverageTest(unittest.TestCase):
   def test_only_explicit_outputs(self):
@@ -567,6 +624,41 @@ class VerifierTest(ServeFlowTest):
     checks.deterministic_gate = gate
     self.codes = [(0, 1)] * 5
     return asyncio.run(serve.solve(session))
+
+  def test_source_review_handoff(self):
+    session = FakeSession()
+    session.instruction = "Write /output/constraint_register.xlsx"
+    session.exec = mock.AsyncMock(return_value={"exit_code": 0, "output": '["spec.pdf"]'})
+    session.write_file = mock.AsyncMock()
+    session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
+    with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
+        checks, "snapshot_stubs", return_value=True):
+      answer = self.run_flow(session, ["source summary", "worker", "VERDICT: FAIL", "fixed"])
+    self.assertEqual(answer, "fixed")
+    self.assertIn("independent source reviewer", self.runs[0])
+    for text in self.runs[1:]:
+      self.assertIn(source_review.LEDGER, text)
+      self.assertIn("1 sources pending", text)
+    copies = [call.args[1] for call in session.write_file.await_args_list
+              if call.args[0] == source_review.LEDGER]
+    self.assertEqual(len(copies), 2)
+    self.assertEqual(copies[0], copies[1])
+
+  def test_source_review_skips_short_disabled_and_unrelated(self):
+    session = FakeSession()
+    session.exec = mock.AsyncMock()
+    with mock.patch.dict(os.environ, ENABLE_SOURCE_REVIEW="0"):
+      session.instruction = "Submit requirements register"
+      self.run_flow(session, ["worker", "VERDICT: PASS"])
+    self.assertNotIn(source_review.LEDGER, self.runs[0])
+    self.runs.clear()
+    self.run_flow(FakeSession(), ["worker", "VERDICT: PASS"])
+    self.assertEqual(len(self.runs), 2)
+    self.runs.clear()
+    short = FakeSession(timeout=600)
+    short.instruction = session.instruction
+    self.run_flow(short, ["worker"])
+    self.assertEqual(self.runs, [short.instruction])
 
   def test_missing_verdict_retries_once_and_can_repair(self):
     session = FakeSession()
@@ -1982,6 +2074,53 @@ class GuardedRepairTest(ServeFlowTest):
     self.texts = ["worker", "repaired"]
     with tempfile.TemporaryDirectory():
       return asyncio.run(serve.solve(session))
+
+  def test_stopped_repair_with_answer_rolls_back(self):
+    async def process(*args, **kw):
+      result = await self.fake_process(*args, **kw)
+      result.stopped = len(self.runs) == 2
+      return result
+    with mock.patch.object(serve.taskbridge, "run_process", process):
+      answer = self.run_solve(FakeSession(), [["broken"], []])
+    self.assertEqual(answer, "worker")
+    self.assertEqual(self.calls, ["save", "rollback"])
+
+  def test_repair_launch_error_keeps_worker_and_rolls_back(self):
+    async def process(*args, **kw):
+      if self.runs:
+        raise OSError("repair launch failed")
+      return await self.fake_process(*args, **kw)
+    with mock.patch.object(serve.taskbridge, "run_process", process):
+      answer = self.run_solve(FakeSession(), [["broken"]])
+    self.assertEqual(answer, "worker")
+    self.assertEqual(self.calls, ["save", "rollback"])
+
+  def test_all_repair_stages_share_one_budget(self):
+    session = FakeSession()
+    now, caps = [100.], []
+    async def process(*args, **kw):
+      if pathlib.Path(kw["cwd"]).name in ("fix", "repair"):
+        caps.append(kw["deadline"] - now[0])
+        now[0] += 120
+      return await self.fake_process(*args, **kw)
+    self.codes = [(0, 1)] * 5
+    self.texts = ["worker", "format", "VERDICT: FAIL", "corrected", "clean"]
+    checks.deterministic_gate = mock.AsyncMock(side_effect=[
+        checks.GateOutcome(True, defects=["bad"]) for _ in range(3)
+    ] + [checks.GateOutcome(True)])
+    with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1", REPAIR_BUDGET_SEC="600"), \
+         mock.patch.object(serve.taskbridge, "run_process", process), \
+         mock.patch.object(serve, "time", types.SimpleNamespace(monotonic=lambda: now[0])):
+      self.assertEqual(asyncio.run(serve.solve(session)), "corrected")
+    self.assertEqual(caps, [600, 480, 360])
+
+  def test_nonzero_review_repair_with_answer_rolls_back(self):
+    with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1"):
+      self.codes = [(0, 1), (0, 1), (1, 1)]
+      self.texts = ["worker", "VERDICT: FAIL", "claimed fixed"]
+      checks.deterministic_gate = mock.AsyncMock(return_value=checks.GateOutcome(True))
+      self.assertEqual(asyncio.run(serve.solve(FakeSession())), "worker")
+    self.assertEqual(self.calls, ["save", "rollback"])
 
   def test_failed_checkpoint_skips_repair(self):
     with mock.patch.object(tournament, "checkpoint_workspace", return_value=-1):

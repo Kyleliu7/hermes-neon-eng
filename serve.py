@@ -38,6 +38,7 @@ from typing import Any
 import checks
 import prescan
 import prompts
+import source_review
 import taskbridge
 import tournament
 
@@ -46,6 +47,7 @@ HERMES = "/opt/harness/venv/bin/hermes"
 # Per-stage caps on agent turns (tool-call rounds), so no stage can loop for
 # thousands of calls. Each is overridable through its environment variable.
 TURN_CAPS = {
+    "sources": ("MAX_TURNS_SOURCES", 40),
     "worker": ("MAX_TURNS_WORKER", 220),
     "verifier": ("MAX_TURNS_VERIFIER", 50),
     "repair": ("MAX_TURNS_REPAIR", 120),
@@ -215,7 +217,7 @@ def summary_route() -> dict[str, Any]:
 
 
 def max_turns(stage: str = "worker") -> int:
-  """Returns the agent turn cap for a stage: worker, verifier or repair."""
+  """Return the turn cap for the requested stage."""
   name, default = TURN_CAPS.get(stage, TURN_CAPS["worker"])
   return taskbridge.positive_int(os.environ.get(name), default)
 
@@ -491,7 +493,7 @@ def keep_final(session: taskbridge.Session):
   try:
     yield
   finally:
-    session.final_message = before or session.final_message
+    session.final_message = before
 
 
 async def chat(
@@ -647,6 +649,40 @@ async def register_stage(session, target: str, phase: str) -> str:
   return "\nAutomated register check unavailable. Review source coverage manually."
 
 
+async def review_sources(session, relay, scratch, amap):
+  """Retain an independent copy for the verifier even if the worker edits /tmp."""
+  if (os.environ.get("ENABLE_SOURCE_REVIEW", "1") != "1"
+      or not source_review.requested(session.instruction)):
+    return "", ""
+  left = session.time_left()
+  if (session.workdir in ("", "/") or left is None or left < 1200
+      or session.cancelled.is_set()):
+    return source_review.MANUAL, ""
+  try:
+    paths = await source_review.inventory(session)
+    home = scratch / "sources"
+    prepare_home(home, session, relay, "sources")
+    cap = min(session.time_left() * .12,
+              taskbridge.positive_int(os.environ.get("SOURCE_REVIEW_SEC"), 300))
+    with keep_final(session):
+      done, events = await chat(
+          session, relay, home, source_review.instruction(session.instruction, amap),
+          cap_sec=cap,
+      )
+    if session.cancelled.is_set():
+      return "", ""
+    raw = await session.read_file(source_review.DRAFT)
+    summary, ledger = source_review.reconcile(
+        paths, raw, done.stopped or done.code != 0 or turn_failed(done, events))
+    await session.write_file(source_review.LEDGER, ledger)
+    await session.log("source review: " + json.dumps(
+        dict(summary, pending=len(summary["pending"]))))
+    return source_review.handoff(summary), ledger
+  except Exception as exc:
+    await session.log(f"source review unavailable: {type(exc).__name__}")
+    return source_review.MANUAL, ""
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Hermes on the task session and returns the final answer.
 
@@ -674,6 +710,10 @@ async def solve(session: taskbridge.Session) -> str:
         await checks.snapshot_stubs(session)
       if amap:
         await session.log(f"prescan: authority map {len(amap)} chars")
+      ledger = ""
+      if full:
+        source_note, ledger = await review_sources(session, relay, pathlib.Path(scratch), amap)
+        amap += source_note
       enabled = full and os.environ.get("ENABLE_REGISTER_SCAN") == "1"
       registers = set(REGISTER_NAME.findall(session.instruction.lower())) if enabled else set()
       target = registers.pop() if len(registers) == 1 and session.workdir not in ("", "/") else ""
@@ -702,13 +742,20 @@ async def solve(session: taskbridge.Session) -> str:
             cap_sec=cap,
         )
       if full:
-        baseline = await repair(session, relay, home, started)
+        budget = RepairBudget()
+        baseline = await repair(session, relay, home, started, budget)
         if target:
           amap += await register_stage(session, target, "review")
         if not judged:  # the tournament judge already audited the result
+          if ledger and not session.cancelled.is_set():
+            try:
+              await session.write_file(source_review.LEDGER, ledger)
+            except Exception:
+              amap = amap.replace(source_note, source_review.MANUAL)
+              await session.log("source review: could not restore independent ledger")
           revised = await verify(
               session, relay, pathlib.Path(scratch), started, events, amap,
-              baseline,
+              baseline, budget,
           )
           if revised:
             events.result = {"text": revised}
@@ -967,11 +1014,40 @@ async def reject_repair(
   return before if restored >= 0 else checks.GateOutcome()
 
 
+class RepairBudget:
+  """Per-task allowance shared by all repair chats, including retries."""
+
+  def __init__(self):
+    self.left = taskbridge.positive_int(os.environ.get("REPAIR_BUDGET_SEC"), 600)
+
+  async def run(self, session, relay, home, prompt):
+    left = session.time_left()
+    cap = self.left if left is None else min(self.left, left - REPAIR_RESERVE_SEC)
+    if cap <= 0 or session.cancelled.is_set():
+      return None
+    start = time.monotonic()
+    try:
+      with keep_final(session):
+        done, events = await chat(session, relay, home, prompt, cap_sec=cap)
+    except (OSError, taskbridge.TaskError, asyncio.TimeoutError) as exc:
+      await session.log(f"repair error: {type(exc).__name__}")
+      return None
+    finally:
+      self.left = max(0, self.left - (time.monotonic() - start))
+    await session.log(f"repair budget: {self.left:.1f}s left")
+    if (done.stopped or done.code != 0 or turn_failed(done, events)
+        or session.cancelled.is_set() or not events.answer):
+      await session.log("repair incomplete; rejecting changes")
+      return None
+    return events
+
+
 async def repair(
     session: taskbridge.Session,
     relay: taskbridge.Relay,
     home: pathlib.Path,
     started: float,
+    budget: RepairBudget,
 ) -> checks.GateOutcome:
   """Runs the gate and at most one guarded turn to fix defects."""
 
@@ -993,13 +1069,8 @@ async def repair(
     return before
   after = checks.GateOutcome()
   try:
-    left = session.time_left()
-    cap = None if left is None else left - GATE_MIN_SEC
-    with keep_final(session):
-      await chat(
-          session, relay, fix_home, prompts.fix_instruction(before.defects), cap_sec=cap,
-      )
-    if enough(GATE_MIN_SEC):
+    fixed = await budget.run(session, relay, fix_home, prompts.fix_instruction(before.defects))
+    if fixed and enough(GATE_MIN_SEC):
       after = await checks.deterministic_gate(session, time.monotonic() - started)
   finally:
     outcome = await reject_repair(session, before, after)
@@ -1025,6 +1096,7 @@ async def verify(
     worker: Events,
     amap: str = "",
     baseline: checks.GateOutcome | None = None,
+    budget: RepairBudget | None = None,
 ) -> str:
   """Runs a fresh-context peer review and at most one repair turn on FAIL.
 
@@ -1077,6 +1149,10 @@ async def verify(
       or remaining() <= REPAIR_MIN_SEC
   ):
     return ""
+  budget = budget or RepairBudget()
+  if not budget.left:
+    await session.log("review repair skipped: repair budget exhausted")
+    return ""
   home = scratch / "repair"
   prepare_home(home, session, relay, "repair")
   if baseline is None or not await save_repair_checkpoint(session, baseline):
@@ -1085,33 +1161,25 @@ async def verify(
     return ""
   after = checks.GateOutcome()
   try:
-    with keep_final(session):
-      _, fixed = await chat(
-          session,
-          relay,
-          home,
-          prompts.repair_from_review_instruction(
-              session.instruction, report, amap
-          ),
-          cap_sec=(None if session.time_left() is None else remaining() - REPAIR_RESERVE_SEC),
-      )
-    if remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
+    fixed = await budget.run(
+        session, relay, home,
+        prompts.repair_from_review_instruction(session.instruction, report, amap),
+    )
+    if fixed and remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
       after = await checks.deterministic_gate(session, time.monotonic() - started)
       if (after.ok and 0 < len(after.defects) <= len(baseline.defects)
           and baseline.checked_paths <= after.checked_paths
-          and remaining() > FIX_MIN_SEC):
+          and budget.left > 0 and remaining() > FIX_MIN_SEC):
         await session.log("deliverable check after review: " + "; ".join(after.defects[:10]))
         defects = after.defects
         after = checks.GateOutcome()
-        with keep_final(session):
-          await chat(session, relay, home, prompts.fix_instruction(defects),
-                     cap_sec=remaining() - GATE_MIN_SEC)
+        cleaned = await budget.run(session, relay, home, prompts.fix_instruction(defects))
         after = (await checks.deterministic_gate(session, time.monotonic() - started)
-                 if remaining() > GATE_MIN_SEC and not session.cancelled.is_set()
+                 if cleaned and remaining() > GATE_MIN_SEC and not session.cancelled.is_set()
                  else checks.GateOutcome())
   finally:
     accepted = await reject_repair(session, baseline, after)
-  return fixed.answer if accepted is after else ""
+  return fixed.answer if fixed and accepted is after else ""
 
 
 if __name__ == "__main__":
