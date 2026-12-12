@@ -622,7 +622,11 @@ async def register_stage(session, target: str, phase: str) -> str:
     result = await session.exec(shlex.join(args), 35)
     if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
       raise ValueError("scan incomplete")
-    data = json.loads(result["output"])
+    # The task bridge merges library warnings and command output.
+    marker = "REGISTER_RESULT "
+    line = next(line for line in reversed(result["output"].splitlines())
+                if line.startswith(marker))
+    data = json.loads(line[len(marker):])
     await session.log(f"register {phase}: " + json.dumps(data)[:400])
     if phase == "scan":
       return (

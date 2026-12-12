@@ -594,7 +594,8 @@ class VerifierTest(ServeFlowTest):
     session.instruction = "Write /output/constraint_register.csv"
     session.write_file = mock.AsyncMock()
     session.exec = mock.AsyncMock(return_value={
-        "exit_code": 0, "output": '{"status":"reviewed","possible_gaps":4}'})
+        "exit_code": 0, "output": 'warning: deprecated API\nREGISTER_RESULT '
+        '{"status":"reviewed","possible_gaps":4}\nwarning: cleanup'})
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
       self.run_flow(session, ["worker", "VERDICT: FAIL", "repaired"])

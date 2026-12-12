@@ -57,7 +57,10 @@ def sheet_rows(data):
 def blocks(path, flags):
   ext = path.suffix.lower()
   if ext == ".pdf":
-    import fitz
+    try:
+      import pymupdf as fitz
+    except ImportError:
+      import fitz
     with fitz.open(path) as pdf:
       if len(pdf) > 20:
         flags.append("page limit")
@@ -212,5 +215,5 @@ def review(root, target, outputs, index=INDEX, gaps=GAPS):
 
 if __name__ == "__main__":
   root = Path(sys.argv[1])
-  print(json.dumps(extract(root) if len(sys.argv) == 2 else
-                   review(root, sys.argv[2], sys.argv[3:])))
+  result = extract(root) if len(sys.argv) == 2 else review(root, sys.argv[2], sys.argv[3:])
+  print("REGISTER_RESULT " + json.dumps(result))
