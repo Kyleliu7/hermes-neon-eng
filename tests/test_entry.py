@@ -400,8 +400,30 @@ class SourceReviewTest(unittest.TestCase):
     for line in ("REQUIRED COVERAGE: 4/5", "**REQUIRED COVERAGE:** 4/5",
                  "MISMATCH: expected a number, found text", "- MISMATCH: incorrect winner"):
       self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "FAIL")
-    for line in ("REQUIRED COVERAGE: 5/5", "REQUIRED COVERAGE: 6/5", "MISMATCH: none", "raw ratio: 2/3"):
+    for line in ("REQUIRED COVERAGE: 5/5", "MISMATCH: none", "raw ratio: 2/3"):
       self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "PASS")
+    for ratio in ("6/5", "5/5 by register-row count", "4/5 based on output row count"):
+      self.assertEqual(checks.parse_verdict("REQUIRED COVERAGE: " + ratio + "\nVERDICT: PASS")[0], "UNKNOWN")
+
+  def test_blank_evidence_is_diagnosed_and_not_counted(self):
+    rows = [dict(self.row, evidence=" "), dict(self.row, value=None, evidence=""),
+            dict(source="spec.pdf", status="done")]
+    summary, _ = source_review.reconcile(["spec.pdf"], "\n".join(map(json.dumps, rows)).encode(), False)
+    self.assertEqual(summary["missing_fields"], {"evidence": 2, "value": 1})
+    self.assertEqual(summary["obligations"], 0)
+    self.assertEqual(summary["pending"], ["spec.pdf"])
+
+  def test_standalone_review_validator_matches_host(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      raw = (json.dumps(dict(self.row, evidence="")) + "\n{").encode()
+      paths = ["spec.pdf", "another.md"]
+      (root / "inventory").write_text(json.dumps(paths))
+      (root / "draft").write_bytes(raw)
+      with mock.patch.multiple(source_review, INVENTORY="inventory", DRAFT="draft"):
+        script = source_review.validator_script()
+      result = subprocess.check_output([sys.executable, "-I", "-c", script], cwd=root)
+      self.assertEqual(json.loads(result), source_review.reconcile(paths, raw, False)[0])
 
   def test_resolved_mismatches_do_not_trigger_rollback_or_retry(self):
     for body in ("(none)", "N/A", "No mismatches found", "—", "X — resolved", "X (fixed)"):

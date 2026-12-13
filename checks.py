@@ -554,8 +554,15 @@ def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
   if matches and matches[-1].group(1).upper() == "FAIL":
     return "FAIL", text[matches[-1].end():].strip()
   defects = []
+  ambiguous = False
   for line in text.splitlines():
     coverage = _COVERAGE.match(line)
+    if coverage and (int(coverage[1]) > int(coverage[2]) or re.search(
+        r"\b(?:by|using|based on) (?:the )?(?:register[- ]|output )?row count\b",
+        line[coverage.end():], re.I)):
+      # A row count is not a matching proof. Seek clarification, not a repair.
+      ambiguous = True
+      continue
     if (_open_mismatch(line) or
         (coverage and int(coverage[1]) < int(coverage[2]))):
       defects.append(line.strip())
@@ -565,4 +572,4 @@ def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
       defects.append(line.strip())
   if defects:
     return "FAIL", "\n".join(defects)
-  return ("PASS" if matches else default), ""
+  return ("PASS" if matches and not ambiguous else default), ""

@@ -1,5 +1,6 @@
 """Source-by-source requirements review for registers and decision memos."""
 import json
+import inspect
 import re
 import shlex
 
@@ -8,8 +9,10 @@ import checks
 
 INVENTORY = "/tmp/review_sources.json"
 DRAFT = "/tmp/source_review.jsonl"
+VALIDATOR = "/tmp/check_source_review.py"
 LEDGER = "/tmp/requirements_ledger.jsonl"
 MAX_BYTES = 512 * 1024
+REVIEW_FIELDS = ("clause", "scope", "requirement", "value", "evidence")
 MANUAL = "\nSource review unavailable. Inventory sources and verify deliverable coverage manually."
 DECISION_CHECK = """
 For each item, separate permission to use it from proof that a reference value
@@ -100,7 +103,10 @@ The following request and inventory are context for identifying evidence only.
 End of context. Your only assignment is to populate {DRAFT}, not to solve the
 request above. Inspect one priority source now and append its JSON lines before
 opening the next source. Continue incrementally. Do not defer writes to the end.
-Before stopping, read back the file and report only progress and gaps."""
+After the first source and before stopping, read back the file by running
+python3 -I {VALIDATOR}. Resolve pending paths and invalid fields it reports.
+Repair blanks from the original document. Missing evidence means unresolved,
+never an empty excerpt or invented text. Report only progress and gaps."""
 
 
 def reconcile(paths, raw, interrupted):
@@ -111,6 +117,7 @@ def reconcile(paths, raw, interrupted):
   rows, done, covered, partial = [], set(), set(), set()
   seen = set()
   invalid = 0
+  missing_fields = {}
   for line in raw.decode("utf8", errors="replace").splitlines():
     source = None
     try:
@@ -125,12 +132,15 @@ def reconcile(paths, raw, interrupted):
       # A later entry reopens the source until the reviewer confirms it again.
       done.discard(source)
       if status == "governing":
-        fields = ("clause", "scope", "requirement", "value", "evidence")
+        fields = REVIEW_FIELDS
       elif status in ("excluded", "unresolved"):
         fields = ("reason",)
       else:
         raise ValueError
-      if not all(isinstance(obj[k], str) and obj[k].strip() for k in fields):
+      missing = [k for k in fields if not isinstance(obj.get(k), str) or not obj[k].strip()]
+      if missing:
+        for k in missing:
+          missing_fields[k] = missing_fields.get(k, 0) + 1
         raise ValueError
       row = {k: obj[k] for k in ("source", "status", *fields)}
       key = tuple(row.values())
@@ -148,7 +158,7 @@ def reconcile(paths, raw, interrupted):
   partial.update(r["source"] for r in rows
                  if r["status"] == "governing" and r["source"] in excluded)
   pending = sorted((sources - (covered & done)) | partial)
-  summary = dict(sources=len(sources), pending=pending, invalid=invalid,
+  summary = dict(sources=len(sources), pending=pending, invalid=invalid, missing_fields=missing_fields,
                  truncated=len(paths) > 200, interrupted=interrupted,
                  obligations=sum(r["status"] == "governing" for r in rows))
   text = "\n".join(json.dumps(row, ensure_ascii=False) for row in [summary, *rows])
@@ -170,6 +180,7 @@ def merge_recovery(summary, ledger, raw, interrupted):
   governing = [r["source"] for r in rows.values() if r["status"] == "governing"]
   pending = set(extra["pending"])
   merged = dict(summary, pending=sorted(pending), obligations=len(governing),
+                recovery_missing_fields=extra["missing_fields"],
                 invalid=summary["invalid"] + extra["invalid"],
                 initial_interrupted=summary["interrupted"],
                 interrupted=interrupted or (summary["interrupted"] and bool(pending)),
@@ -180,6 +191,17 @@ def merge_recovery(summary, ledger, raw, interrupted):
   return merged, result
 
 
+def validator_script():
+  """Use the same validation inside the task and again outside its control."""
+  return ("import json, pathlib\n"
+          f"MAX_BYTES = {MAX_BYTES}\nREVIEW_FIELDS = {REVIEW_FIELDS!r}\n"
+          + inspect.getsource(reconcile)
+          + f"\npaths = json.loads(pathlib.Path({INVENTORY!r}).read_text())\n"
+          f"with open({DRAFT!r}, 'rb') as f: raw = f.read(MAX_BYTES + 1)\n"
+          "summary, _ = reconcile(paths, raw, False)\n"
+          "print(json.dumps(summary, ensure_ascii=False))\n")
+
+
 async def inventory(session):
   result = await session.exec("python3 -I -c " + shlex.quote(LIST_SCRIPT), 20)
   if result.get("exit_code") != 0 or result.get("timed_out") or result.get("truncated"):
@@ -188,6 +210,7 @@ async def inventory(session):
   if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
     raise ValueError("invalid inventory")
   await session.write_file(INVENTORY, json.dumps(paths[:200], ensure_ascii=False))
+  await session.write_file(VALIDATOR, validator_script())
   await session.write_file(DRAFT, "")
   return paths
 

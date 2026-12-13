@@ -152,9 +152,11 @@ model. Re-audit governing equations, units, load combinations and factors,
 boundary and support conditions, and catalog or section tables directly against
 raw source documents until feasibility is achieved. Never accept an infeasible fallback."""
 
-AUDIT_REPORT = """For countable mandatory checks, report a line REQUIRED COVERAGE: n/m
-with distinct verified checks and the required total as integers. If the total
-is unknown, explain the gap instead of guessing. List each unresolved discrepancy
+AUDIT_REPORT = """For countable mandatory checks, build a scratch mapping from each
+required item to its source and matching output location. Count each required
+item at most once. Report a line REQUIRED COVERAGE: n/m with verified matches
+and the required total as integers. Never divide output row count by source row
+count. If the total is unknown, omit the ratio and explain the gap. List each unresolved discrepancy
 on its own line starting MISMATCH: with expected, actual and evidence location."""
 
 PREMISE_CHECK = """For each decisive input, check both what the source establishes and

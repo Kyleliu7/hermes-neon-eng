@@ -666,6 +666,7 @@ async def recover_sources(session, relay, scratch, summary, ledger, deadline):
     prepare_home(home, session, relay, "sources")
     prompt = source_review.instruction(session.instruction, "") + (
         "\nThis is a recovery pass. The inventory now lists only unfinished sources. "
+        f"Missing or invalid fields in prior rows: {summary.get('missing_fields', {})}. "
         "Re-read them from scratch. Prioritize broad coverage before detail. "
         "Write a reason for every exclusion and mark done only after a full review.")
     cap = min(cap, deadline - time.monotonic())
@@ -1263,7 +1264,9 @@ async def verify(
     with keep_final(session):
       retry, clarification = await chat(
           session, relay, home,
-          prompts.verifier_instruction(session.instruction, summary, review_map),
+          prompts.verifier_instruction(session.instruction, summary, review_map)
+          + "\nClarify the prior review with an explicit verdict. Reconcile any "
+            "coverage numbers using distinct matches, not raw row counts.",
           cap_sec=min(120, remaining() - REPAIR_MIN_SEC),
       )
     extra = turn_summary(retry, clarification)
