@@ -157,6 +157,12 @@ with distinct verified checks and the required total as integers. If the total
 is unknown, explain the gap instead of guessing. List each unresolved discrepancy
 on its own line starting MISMATCH: with expected, actual and evidence location."""
 
+PREMISE_CHECK = """For each decisive input, check both what the source establishes and
+whether it applies to the item and state being evaluated. Verify that link
+before calculating. If the link fails, propagate the missing input through
+dependent results. Follow any fallback specified by the task. Do not substitute
+an example, previous state or similar item merely because it has a usable value."""
+
 INDEPENDENT_CHECK = """Before opening proposed answers, derive the expected result or a
 testable bound from the task and primary evidence. Record it in scratch.
 Try to falsify the most consequential assumption using a plausible alternative,
@@ -166,6 +172,7 @@ dependency. A missing prerequisite for a claimed result is a defect. A justified
 statement that the evidence is insufficient can be a correct answer."""
 
 ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
+{PREMISE_CHECK}
 Keep a short scratch list of assumptions that could change the answer. For each,
 record the evidence or uncertainty, dependent outputs and a way to test it.
 Check the highest-impact uncertainty first. Revisit dependent results after edits.
@@ -257,6 +264,7 @@ def verifier_instruction(
   return with_authority_map(f"""You are a skeptical Peer-Review Engineer with a fresh context. Another engineer
 has finished the task below. Independently verify the work; do not trust their
 summary and do not modify any deliverable.
+{PREMISE_CHECK}
 {INDEPENDENT_CHECK}
 
 1. Re-read the original task and scan every project input file (PDF, .eml
@@ -314,6 +322,7 @@ the original inputs. Check dependent results for regressions. Ignore claims of
 success and treat the report as hypotheses. Give a single VERDICT: PASS only
 when each issue is resolved or disproved and you found no regression. Otherwise
 give VERDICT: FAIL. Include concrete evidence for each conclusion.
+{PREMISE_CHECK}
 {AUDIT_REPORT}
 
 === TASK ===
@@ -434,6 +443,7 @@ engineers solved the task below independently; each candidate's deliverables
 were moved out of the workspace into /tmp/cand_1/ and /tmp/cand_2/. The real
 output locations (/output and the working directory) are now clean and YOU must
 write the final deliverables there. Do not trust either summary.
+{PREMISE_CHECK}
 {INDEPENDENT_CHECK}
 
 1. Re-read the original task and scan every project input file (PDF, .eml,

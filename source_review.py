@@ -17,12 +17,17 @@ applies. Trace the reference's original scope to the actual item through primary
 records. A copied value or matching label alone cannot establish that link.
 If the link is missing or contradicted, state which limits remain unknown, what
 evidence would resolve them and how this affects every dependent decision.
-Label illustrative calculations as conditional. Never grant unconditional
-acceptance on that basis. Preserve findings supported by independent evidence."""
+Keep unsupported what-if calculations in scratch unless the task asks for them.
+Even then, separate them from the actual decision. A hypothetical result cannot
+supply a missing prerequisite, even for a conditional pass. Use the disposition
+required by the controlling rule. Preserve independently supported findings."""
 DECISION_AUDIT = """
 Before reading the proposed findings, derive each item's disposition from the
 original records. In the independent audit, remove each disputed assumption
 and list the conclusions that lose support. Compare against the saved document.
+Verify the applicability of every decisive reference separately from its arithmetic.
+Report MISMATCH: for each dependent finding that still claims a pass without
+the necessary evidence, including any qualified pass presented as a decision.
 Return VERDICT: FAIL for any unsupported item-level approval, even if the overall
 decision is negative. Distinguish a hold on the work being evaluated from a
 hold on the deliverable itself. Correctly documenting a required stop or missing

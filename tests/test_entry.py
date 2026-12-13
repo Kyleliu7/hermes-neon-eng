@@ -470,6 +470,11 @@ class OutputCoverageTest(unittest.TestCase):
       self.assertIn("dependent outputs", prompts.build_instruction(task, prompts.FULL_TASK_SEC))
       self.assertIn(prompts.INDEPENDENT_CHECK, prompts.verifier_instruction(task, ""))
       self.assertIn(prompts.INDEPENDENT_CHECK, prompts.tournament_judge_instruction(task, "", []))
+      for prompt in (prompts.build_instruction(task, prompts.FULL_TASK_SEC),
+                     prompts.verifier_instruction(task, ""),
+                     prompts.recheck_instruction(task, "wrong input", "", ""),
+                     prompts.tournament_judge_instruction(task, "", [])):
+        self.assertIn(prompts.PREMISE_CHECK, prompt)
 
   def test_source_stage_ends_with_incremental_writes_for_both_review_types(self):
     for task in ("Verify compliance. Save as /output/report.pdf.",
