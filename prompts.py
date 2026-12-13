@@ -143,7 +143,19 @@ model. Re-audit governing equations, units, load combinations and factors,
 boundary and support conditions, and catalog or section tables directly against
 raw source documents until feasibility is achieved. Never accept an infeasible fallback."""
 
+INDEPENDENT_CHECK = """Before opening proposed answers, derive the expected result or a
+testable bound from the task and primary evidence. Record it in scratch.
+Try to falsify the most consequential assumption using a plausible alternative,
+boundary case or independent calculation. Check which conclusions change.
+Report the strongest test, expected and observed results, and any unresolved
+dependency. A missing prerequisite for a claimed result is a defect. A justified
+statement that the evidence is insufficient can be a correct answer."""
+
 ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
+Keep a short scratch list of assumptions that could change the answer. For each,
+record the evidence or uncertainty, dependent outputs and a way to test it.
+Check the highest-impact uncertainty first. Revisit dependent results after edits.
+Keep scratch work out of the requested deliverables.
 
 Phase 1 - Authority and spec-as-code. Read every input file that could matter
 (PDF, .xlsx, .docx, .eml, drawings/CAD, data). Use the Chronological Authority
@@ -231,6 +243,7 @@ def verifier_instruction(
   return with_authority_map(f"""You are a skeptical Peer-Review Engineer with a fresh context. Another engineer
 has finished the task below. Independently verify the work; do not trust their
 summary and do not modify any deliverable.
+{INDEPENDENT_CHECK}
 
 1. Re-read the original task and scan every project input file (PDF, .eml
    emails, .xlsx, .docx, drawings/CAD, data). Check the Chronological Authority
@@ -276,6 +289,23 @@ Report any required model corrections and keep the verdict at FAIL until verifie
 === WORKER SUMMARY (unverified) ===
 {worker_summary or "(none)"}
 """, authority_map)
+
+
+def recheck_instruction(task: str, report: str, answer: str, amap: str) -> str:
+  """Focus an isolated reviewer on the original failures and affected outputs."""
+  return with_authority_map(f"""Read-only repair review. Do not edit any deliverable.
+Reproduce each reported failure against the current saved files or answer using
+the original inputs. Check dependent results for regressions. Ignore claims of
+success and treat the report as hypotheses. Give a single VERDICT: PASS only
+when each issue is resolved or disproved and you found no regression. Otherwise
+give VERDICT: FAIL. Include concrete evidence for each conclusion.
+
+=== TASK ===
+{task}
+=== ORIGINAL FINDINGS ===
+{report}
+=== ANSWER WHEN NO FILE IS AVAILABLE ===
+{answer or "(inspect saved files)"}""", amap)
 
 
 def repair_from_review_instruction(
@@ -374,6 +404,7 @@ engineers solved the task below independently; each candidate's deliverables
 were moved out of the workspace into /tmp/cand_1/ and /tmp/cand_2/. The real
 output locations (/output and the working directory) are now clean and YOU must
 write the final deliverables there. Do not trust either summary.
+{INDEPENDENT_CHECK}
 
 1. Re-read the original task and scan every project input file (PDF, .eml,
    .xlsx, .docx, drawings/CAD, data). Use the Chronological Authority Map (if

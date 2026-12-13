@@ -354,6 +354,27 @@ class SourceReviewTest(unittest.TestCase):
 
 
 class OutputCoverageTest(unittest.TestCase):
+  def test_review_cap_scales_with_uncertainty_and_reserves_repair_time(self):
+    gate = checks.GateOutcome(True, {"/output/a"})
+    worker = types.SimpleNamespace(answer="done")
+    cap = lambda left: serve.review_cap(left, gate, worker, "task")
+    self.assertEqual(cap(2000), 700)
+    gate.checked_paths.add("/output/b")
+    self.assertGreater(cap(2000), 700)
+    multiple = cap(2000)
+    gate.complete = False
+    self.assertGreater(cap(2000), multiple)
+    self.assertEqual(cap(610), 610 - serve.REPAIR_MIN_SEC)
+    self.assertEqual(cap(float("inf")), serve.VERIFY_MAX_SEC)
+    self.assertEqual(cap(20), 0)
+
+  def test_challenge_applies_across_full_tasks_without_changing_short_tasks(self):
+    for task in ("Compare alternatives", "Create a schedule", "Compute the total"):
+      self.assertEqual(prompts.build_instruction(task, 30), task)
+      self.assertIn("dependent outputs", prompts.build_instruction(task, prompts.FULL_TASK_SEC))
+      self.assertIn(prompts.INDEPENDENT_CHECK, prompts.verifier_instruction(task, ""))
+      self.assertIn(prompts.INDEPENDENT_CHECK, prompts.tournament_judge_instruction(task, "", []))
+
   def test_source_stage_ends_with_incremental_writes_for_both_review_types(self):
     for task in ("Verify compliance. Save as /output/report.pdf.",
                  "Submit a constraints register as /output/register.xlsx."):
@@ -696,7 +717,7 @@ class VerifierTest(ServeFlowTest):
     session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
-      answer = self.run_flow(session, ["source summary", "worker", "VERDICT: FAIL", "fixed"])
+      answer = self.run_flow(session, ["source summary", "worker", "VERDICT: FAIL", "fixed", "VERDICT: PASS"])
     self.assertEqual(answer, "fixed")
     self.assertIn("independent source reviewer", self.runs[0])
     self.assertNotIn(source_review.LEDGER, self.runs[1])
@@ -739,9 +760,9 @@ class VerifierTest(ServeFlowTest):
 
   def test_missing_verdict_retries_once_and_can_repair(self):
     session = FakeSession()
-    answer = self.run_flow(session, ["worker", "incomplete", "FAIL: totals differ", "fixed"])
+    answer = self.run_flow(session, ["worker", "incomplete", "FAIL: totals differ", "fixed", "VERDICT: PASS"])
     self.assertEqual(answer, "fixed")
-    self.assertEqual(len(self.runs), 4)
+    self.assertEqual(len(self.runs), 5)
     self.assertIn("verifier verdict: FAIL", session.logs)
 
   def test_stage_deadlines_and_telemetry(self):
@@ -776,7 +797,7 @@ class VerifierTest(ServeFlowTest):
         '{"status":"reviewed","possible_gaps":4}\nwarning: cleanup'})
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
-      self.run_flow(session, ["worker", "VERDICT: FAIL", "repaired"])
+      self.run_flow(session, ["worker", "VERDICT: FAIL", "repaired", "VERDICT: PASS"])
     self.assertIn("source_clauses.jsonl", self.runs[0])
     self.assertNotIn("register_gaps.jsonl", self.runs[0])
     for text in self.runs[1:]:
@@ -813,8 +834,8 @@ class VerifierTest(ServeFlowTest):
 
   def test_contradictory_pass_triggers_repair(self):
     answer = self.run_flow(
-        FakeSession(), ["worker", "[FAIL] inconsistent totals\nVERDICT: PASS", "fixed"])
-    self.assertEqual(len(self.runs), 3)
+        FakeSession(), ["worker", "[FAIL] inconsistent totals\nVERDICT: PASS", "fixed", "VERDICT: PASS"])
+    self.assertEqual(len(self.runs), 4)
     self.assertIn("[FAIL] inconsistent totals", self.runs[2])
     self.assertEqual(answer, "fixed")
 
@@ -843,11 +864,11 @@ class VerifierTest(ServeFlowTest):
 
   def test_fail_triggers_one_repair_and_gate(self):
     answer = self.run_flow(
-        FakeSession(), ["worker", "VERDICT: FAIL\n1. beam fails", "fixed"])
-    self.assertEqual(len(self.runs), 3)
+        FakeSession(), ["worker", "VERDICT: FAIL\n1. beam fails", "fixed", "VERDICT: PASS"])
+    self.assertEqual(len(self.runs), 4)
     self.assertIn("1. beam fails", self.runs[2])
     self.assertEqual(answer, "fixed")
-    self.assertEqual(self.gates, 2)  # format gate + gate after repair
+    self.assertEqual(self.gates, 3)  # before repair, after repair, after independent review
 
   def test_fail_without_time_does_not_repair(self):
     self.run_flow(FakeSession(left=500), ["w", "VERDICT: FAIL"])
@@ -992,8 +1013,8 @@ class LoggingWiringTest(VerifierTest):
     session = FakeSession()
     session.instruction = "Verify compliance. Save the decision as /output/result.pdf."
     with mock.patch.dict(os.environ, ENABLE_SOURCE_REVIEW="0"):
-      self.run_flow(session, ["WORKER-CONCLUSION", "VERDICT: FAIL\n1. Unsupported approval", "fixed"])
-    worker, verifier, repair = self.runs
+      self.run_flow(session, ["WORKER-CONCLUSION", "VERDICT: FAIL\n1. Unsupported approval", "fixed", "VERDICT: PASS"])
+    worker, verifier, repair, recheck = self.runs
     for text in (worker, verifier, repair):
       self.assertIn(source_review.DECISION_CHECK.strip(), text)
     self.assertNotIn("WORKER-CONCLUSION", verifier)
@@ -1025,8 +1046,8 @@ class LoggingWiringTest(VerifierTest):
       return "PROJECT INVENTORY MAP-XYZ" if timeout >= 900 else ""
     prescan.authority_map = fake
     session = FakeSession()
-    self.run_flow(session, ["worker", "VERDICT: FAIL\n1. bad", "fixed"])
-    self.assertEqual(len(self.runs), 3)
+    self.run_flow(session, ["worker", "VERDICT: FAIL\n1. bad", "fixed", "VERDICT: PASS"])
+    self.assertEqual(len(self.runs), 4)
     for text in self.runs:
       self.assertIn("MAP-XYZ", text)
     self.assertTrue(any(l.startswith("prescan:") for l in session.logs))
@@ -2195,20 +2216,20 @@ class GuardedRepairTest(ServeFlowTest):
     session = FakeSession()
     now, caps = [100.], []
     async def process(*args, **kw):
-      if pathlib.Path(kw["cwd"]).name in ("fix", "repair"):
+      if pathlib.Path(kw["cwd"]).name in ("fix", "repair", "recheck"):
         caps.append(kw["deadline"] - now[0])
         now[0] += 120
       return await self.fake_process(*args, **kw)
-    self.codes = [(0, 1)] * 5
-    self.texts = ["worker", "format", "VERDICT: FAIL", "corrected", "clean"]
+    self.codes = [(0, 1)] * 6
+    self.texts = ["worker", "format", "VERDICT: FAIL", "corrected", "clean", "VERDICT: PASS"]
     checks.deterministic_gate = mock.AsyncMock(side_effect=[
         checks.GateOutcome(True, defects=["bad"]) for _ in range(3)
-    ] + [checks.GateOutcome(True)])
+    ] + [checks.GateOutcome(True)] * 2)
     with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1", REPAIR_BUDGET_SEC="600"), \
          mock.patch.object(serve.taskbridge, "run_process", process), \
          mock.patch.object(serve, "time", types.SimpleNamespace(monotonic=lambda: now[0])):
       self.assertEqual(asyncio.run(serve.solve(session)), "corrected")
-    self.assertEqual(caps, [600, 480, 360])
+    self.assertEqual(caps, [600, 360, 240, 120])
 
   def test_nonzero_review_repair_with_answer_rolls_back(self):
     with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1"):
@@ -2217,6 +2238,37 @@ class GuardedRepairTest(ServeFlowTest):
       checks.deterministic_gate = mock.AsyncMock(return_value=checks.GateOutcome(True))
       self.assertEqual(asyncio.run(serve.solve(FakeSession())), "worker")
     self.assertEqual(self.calls, ["save", "rollback"])
+
+  def run_recheck(self, verdict, final=None, code=0):
+    session = FakeSession()
+    gate = checks.GateOutcome(True, {"/output/result.txt"})
+    checks.deterministic_gate = mock.AsyncMock(side_effect=[gate, gate, final or gate])
+    self.codes = [(0, 1)] * 3 + [(code, 1)]
+    self.texts = ["WORKER-CLAIM", "VERDICT: FAIL\nwrong sign", "REPAIR-CLAIM", verdict]
+    with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1"):
+      return asyncio.run(serve.solve(session))
+
+  def test_file_review_and_recheck_hide_proposed_conclusions(self):
+    self.assertEqual(self.run_recheck("VERDICT: PASS\nsign verified"), "REPAIR-CLAIM")
+    self.assertNotIn("WORKER-CLAIM", self.runs[1])
+    self.assertNotIn("REPAIR-CLAIM", self.runs[3])
+    self.assertIn("wrong sign", self.runs[3])
+    self.assertEqual(self.calls, ["save"])
+
+  def test_recheck_rejects_unresolved_or_failed_review(self):
+    for verdict, code in (("VERDICT: FAIL", 0), ("uncertain", 0),
+                          ("VERDICT: PASS", 1), ("FAIL: regression\nVERDICT: PASS", 0)):
+      with self.subTest(verdict=verdict, code=code):
+        self.calls.clear()
+        self.assertEqual(self.run_recheck(verdict, code=code), "WORKER-CLAIM")
+        self.assertEqual(self.calls, ["save", "rollback"])
+
+  def test_recheck_pass_cannot_override_final_gate(self):
+    for final in (checks.GateOutcome(), checks.GateOutcome(True),
+                  checks.GateOutcome(True, {"/output/result.txt"}, ["broken"])):
+      self.calls.clear()
+      self.assertEqual(self.run_recheck("VERDICT: PASS", final), "WORKER-CLAIM")
+      self.assertEqual(self.calls, ["save", "rollback"])
 
   def test_failed_checkpoint_skips_repair(self):
     with mock.patch.object(tournament, "checkpoint_workspace", return_value=-1):
@@ -2254,13 +2306,13 @@ class GuardedRepairTest(ServeFlowTest):
       self.assertEqual(asyncio.run(serve.solve(FakeSession())), "worker")
     self.assertEqual(self.calls, ["save", "rollback"])
 
-  def test_better_or_equal_repair_is_kept(self):
+  def test_format_repair_requires_progress(self):
     self.run_solve(FakeSession(), [["a: bad"], []])
     self.assertEqual(self.calls, ["save"])
     self.calls.clear()
     self.runs.clear()
     self.run_solve(FakeSession(), [["a: bad"], ["a: bad"]])
-    self.assertEqual(self.calls, ["save"])
+    self.assertEqual(self.calls, ["save", "rollback"])
 
   def test_clean_deliverables_take_no_snapshot(self):
     self.run_solve(FakeSession(), [[]])
