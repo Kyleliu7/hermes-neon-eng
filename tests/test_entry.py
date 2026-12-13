@@ -354,6 +354,16 @@ class SourceReviewTest(unittest.TestCase):
 
 
 class OutputCoverageTest(unittest.TestCase):
+  def test_source_stage_ends_with_incremental_writes_for_both_review_types(self):
+    for task in ("Verify compliance. Save as /output/report.pdf.",
+                 "Submit a constraints register as /output/register.xlsx."):
+      prompt = source_review.instruction(task, "INVENTORY-END")
+      tail = prompt.split("INVENTORY-END")[-1]
+      self.assertIn(task, prompt)
+      self.assertIn(source_review.DRAFT, tail)
+      self.assertIn("append its JSON lines before", tail)
+      self.assertIn("read back the file", tail)
+
   def test_output_intent_independent_of_noun_and_format(self):
     for ext in ("md", "csv", "pdf", "docx"):
       path = f"/output/phase 2/decision.{ext}"

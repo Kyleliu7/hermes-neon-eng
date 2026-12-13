@@ -88,9 +88,14 @@ reason (give superseding authority or what remains unknown). Never guess.
 End each fully reviewed source with a separate object with source and status="done".
 Use unresolved for partial work. Do not mark partial sources done.{focus}
 
-Task for context:
+The following request and inventory are context for identifying evidence only.
 {task}
-{inventory}"""
+{inventory}
+
+End of context. Your only assignment is to populate {DRAFT}, not to solve the
+request above. Inspect one priority source now and append its JSON lines before
+opening the next source. Continue incrementally. Do not defer writes to the end.
+Before stopping, read back the file and report only progress and gaps."""
 
 
 def reconcile(paths, raw, interrupted):
