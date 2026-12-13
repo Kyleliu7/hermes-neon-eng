@@ -115,7 +115,12 @@ then refine it. {SPATIAL_CHECKS}
 Re-derive every anchor, entry and datum coordinate directly from the source
 drawings and specs, and write `/tmp/spec_suite.py` BEFORE finalizing the design."""
 
-REGISTER_CHECKS = """Check for one atomic row per constraint, using the clause's
+REGISTER_CHECKS = """Derive the required set from primary sources before counting rows.
+Map each applicable requirement to supporting output and back. Deduplicate by
+scope and condition. Record gaps and justified exclusions separately in scratch.
+Test any stated coverage minimum against distinct supported matches. Never infer
+coverage from row count or use a partial source inventory as the denominator.
+Check for one atomic row per constraint, using the clause's
 exact numbers and the task's wording for scope and applies-to fields. Validate
 every CSV/table cell against its schema: ID, view and code columns hold bare
 atomic identifiers with no appended narrative. For review or audit tasks, test every
@@ -130,7 +135,11 @@ from the `/tmp/spec_suite.py` assertions.
 SCOPE_STATEMENTS = """In engineering memos and reviews, explicitly state applicable boundary/negative conclusions: unaffected items/ratings,
 records/IDs absent from project files, data not used, and who solely holds approval/certification authority."""
 
-FINAL_CONSISTENCY = """Before packaging, verify every distinct entity/plant/zone/circuit individually passes all hard constraints; one passing entity never implies all pass.
+FINAL_CONSISTENCY = """Reopen saved outputs and test field types, units and cardinality against
+the requested schema. Keep single values separate from explanations. For each
+reported selection, recompute the deciding criterion over all eligible cases,
+including ties. Assert that the selected ID and value agree across outputs.
+Before packaging, verify every distinct entity/plant/zone/circuit individually passes all hard constraints; one passing entity never implies all pass.
 Cross-check every elevation, revision number, status and closing-section recommendation across the entire deliverable for self-contradiction."""
 
 FINAL_REPLY = """Make the final assistant message self-contained. Include final dispositions and
@@ -142,6 +151,11 @@ solutions far above the cost or budget bound, treat it as a bug in your engineer
 model. Re-audit governing equations, units, load combinations and factors,
 boundary and support conditions, and catalog or section tables directly against
 raw source documents until feasibility is achieved. Never accept an infeasible fallback."""
+
+AUDIT_REPORT = """For countable mandatory checks, report a line REQUIRED COVERAGE: n/m
+with distinct verified checks and the required total as integers. If the total
+is unknown, explain the gap instead of guessing. List each unresolved discrepancy
+on its own line starting MISMATCH: with expected, actual and evidence location."""
 
 INDEPENDENT_CHECK = """Before opening proposed answers, derive the expected result or a
 testable bound from the task and primary evidence. Record it in scratch.
@@ -277,6 +291,7 @@ Report any required model corrections and keep the verdict at FAIL until verifie
 {GEOMETRY_AND_AUDIT}
 {SCOPE_STATEMENTS}
 {FINAL_CONSISTENCY}
+{AUDIT_REPORT}
 4. Report open HOLDs and use `VERDICT: FAIL` while any hold remains.
    Any unresolved `FAIL` line from an independent check requires `VERDICT: FAIL`.
    Never dismiss an unresolved failure as sound or minor. Give the exact
@@ -299,6 +314,7 @@ the original inputs. Check dependent results for regressions. Ignore claims of
 success and treat the report as hypotheses. Give a single VERDICT: PASS only
 when each issue is resolved or disproved and you found no regression. Otherwise
 give VERDICT: FAIL. Include concrete evidence for each conclusion.
+{AUDIT_REPORT}
 
 === TASK ===
 {task}
@@ -306,6 +322,20 @@ give VERDICT: FAIL. Include concrete evidence for each conclusion.
 {report}
 === ANSWER WHEN NO FILE IS AVAILABLE ===
 {answer or "(inspect saved files)"}""", amap)
+
+
+def focused_correction(task: str, report: str, amap: str) -> str:
+  return with_authority_map(f"""A recheck found a remaining mismatch. Inspect the
+current saved outputs against the original evidence. Limit edits to confirmed
+mismatches and their dependencies. Preserve valid work and skip unrelated
+optimization. Rerun the full checks and reopen affected outputs. Return a
+self-contained final answer including any limitations.
+{FINAL_CONSISTENCY}
+
+=== ORIGINAL TASK ===
+{task}
+=== REVIEW HISTORY ===
+{report}""", amap)
 
 
 def repair_from_review_instruction(

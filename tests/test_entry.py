@@ -312,10 +312,82 @@ class SourceReviewTest(unittest.TestCase):
     data = ("\n".join(map(json.dumps, rows)) + "\n{").encode()
     summary, text = source_review.reconcile(
         ["spec.pdf", "old.pdf", "scan.pdf", "missing.pdf"], data, True)
-    self.assertEqual(summary["pending"], ["missing.pdf", "scan.pdf"])
+    self.assertEqual(summary["pending"], ["missing.pdf", "scan.pdf", "spec.pdf"])
     self.assertEqual((summary["invalid"], summary["obligations"]), (3, 1))
     self.assertNotIn("invented.pdf", text)
     self.assertIn("partial", source_review.handoff(summary))
+
+  def test_recovery_preserves_valid_evidence_and_rejects_out_of_scope_rows(self):
+    def data(*rows):
+      return "\n".join(map(json.dumps, rows)).encode()
+    done = dict(source="spec.pdf", status="done")
+    old = dict(source="old", status="excluded", reason="obsolete")
+    summary, ledger = source_review.reconcile(
+        ["spec.pdf", "old"], data(self.row, self.row, old, dict(old, status="done")), True)
+    self.assertEqual(summary["obligations"], 1)
+    result, text = source_review.merge_recovery(
+        summary, ledger, data(self.row, done, dict(self.row, source="old")), False)
+    self.assertEqual(result["pending"], [])
+    self.assertEqual((result["invalid"], result["recovered"], result["obligations"]), (1, 1, 1))
+    self.assertIn("obsolete", text)
+    for retry in (data(done), data(self.row, done, dict(self.row, value="")),
+                  data(dict(old, source="spec.pdf"), done)):
+      result, text = source_review.merge_recovery(summary, ledger, retry, False)
+      self.assertEqual(result["pending"], ["spec.pdf"])
+      self.assertIn("Minimum height", text)
+
+  def test_recovery_skips_exhausted_budget_and_preserves_primary_on_error(self):
+    session = FakeSession()
+    session.write_file = mock.AsyncMock(side_effect=OSError())
+    original = ({"pending": ["a"]}, "original")
+    for seconds in (0, 90):
+      with mock.patch.object(serve, "time", types.SimpleNamespace(monotonic=lambda: 0)):
+        self.assertEqual(asyncio.run(serve.recover_sources(
+            session, None, None, *original, seconds)), original)
+    session.write_file.assert_awaited_once()
+
+  def test_late_evidence_or_conflicting_status_reopens_a_source(self):
+    done = dict(source="spec.pdf", status="done")
+    excluded = dict(source="spec.pdf", status="excluded", reason="obsolete")
+    for rows in ([done, self.row], [self.row, excluded, done]):
+      raw = "\n".join(map(json.dumps, rows)).encode()
+      summary, _ = source_review.reconcile(["spec.pdf"], raw, False)
+      self.assertEqual(summary["pending"], ["spec.pdf"])
+
+  def test_interrupted_review_recovers_only_missing_sources(self):
+    session = FakeSession()
+    session.instruction = "Create a compliance register."
+    paths = ["old.pdf", "spec.pdf"]
+    session.exec = mock.AsyncMock(return_value={"exit_code": 0, "output": json.dumps(paths)})
+    session.write_file = mock.AsyncMock()
+    def draft(row):
+      return (json.dumps(row) + "\n" + json.dumps(
+          dict(source=row["source"], status="done"))).encode()
+    session.read_file = mock.AsyncMock(side_effect=[
+        draft(dict(source="old.pdf", status="excluded", reason="obsolete")), draft(self.row)])
+    turns = [types.SimpleNamespace(code=code, stopped=False) for code in (1, 0)]
+    events = types.SimpleNamespace(raw_answer="ok", streamed="")
+    with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+        serve, "prepare_home"), mock.patch.object(
+        serve, "chat", side_effect=[(turn, events) for turn in turns]) as chat:
+      _, ledger = asyncio.run(serve.review_sources(session, None, pathlib.Path(folder), ""))
+    inventories = [json.loads(call.args[1]) for call in session.write_file.await_args_list
+                   if call.args[0] == source_review.INVENTORY]
+    self.assertEqual(inventories, [paths, ["spec.pdf"], paths])
+    self.assertLessEqual(chat.await_args_list[1].kwargs["cap_sec"], 120)
+    summary = json.loads(ledger.splitlines()[0])
+    self.assertEqual(summary["pending"], [])
+    self.assertEqual(summary["recovered"], 1)
+    self.assertTrue(summary["interrupted"])
+    self.assertIn("obsolete", ledger)
+    self.assertIn("Minimum height", ledger)
+
+  def test_coverage_shortfalls_and_mismatches_override_pass(self):
+    for line in ("REQUIRED COVERAGE: 4/5", "REQUIRED COVERAGE: 6/5",
+                 "MISMATCH: expected a number, found text", "- MISMATCH: incorrect winner"):
+      self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "FAIL")
+    for line in ("REQUIRED COVERAGE: 5/5", "MISMATCH: none", "raw ratio: 2/3"):
+      self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "PASS")
 
   def test_missing_completion_and_limit_are_flagged(self):
     paths = ["spec.pdf"] + [str(i) for i in range(200)]
@@ -706,7 +778,7 @@ class VerifierTest(ServeFlowTest):
       self.gates += 1
       return checks.GateOutcome(True)
     checks.deterministic_gate = gate
-    self.codes = [(0, 1)] * 5
+    self.codes = [(0, 1)] * 6
     return asyncio.run(serve.solve(session))
 
   def test_source_review_handoff(self):
@@ -717,11 +789,13 @@ class VerifierTest(ServeFlowTest):
     session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
-      answer = self.run_flow(session, ["source summary", "worker", "VERDICT: FAIL", "fixed", "VERDICT: PASS"])
+      answer = self.run_flow(session, ["source summary", "recovery", "worker", "VERDICT: FAIL", "fixed", "VERDICT: PASS"])
     self.assertEqual(answer, "fixed")
     self.assertIn("independent source reviewer", self.runs[0])
-    self.assertNotIn(source_review.LEDGER, self.runs[1])
-    for text in self.runs[2:]:
+    self.assertIn("recovery pass", self.runs[1])
+    self.assertNotIn(source_review.LEDGER, self.runs[2])
+    self.assertIn("spec.pdf", self.runs[2])
+    for text in self.runs[3:]:
       self.assertIn(source_review.LEDGER, text)
       self.assertIn("1 sources pending", text)
     copies = [call.args[1] for call in session.write_file.await_args_list
@@ -737,8 +811,8 @@ class VerifierTest(ServeFlowTest):
     session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
-      self.run_flow(session, ["source summary", "worker", "VERDICT: PASS"])
-    for text in self.runs[1:]:
+      self.run_flow(session, ["source summary", "recovery", "worker", "VERDICT: PASS"])
+    for text in self.runs[2:]:
       self.assertIn("conditional calculations", text)
       self.assertNotIn("actual packaged register row", text)
 
@@ -2269,6 +2343,26 @@ class GuardedRepairTest(ServeFlowTest):
       self.calls.clear()
       self.assertEqual(self.run_recheck("VERDICT: PASS", final), "WORKER-CLAIM")
       self.assertEqual(self.calls, ["save", "rollback"])
+
+  def test_focused_correction_requires_fresh_pass_and_is_bounded(self):
+    gate = checks.GateOutcome(True, {"/output/result.txt"})
+    mismatch = "VERDICT: FAIL\nMISMATCH: expected 8 in table, observed 9"
+    for verdict in ("VERDICT: PASS", mismatch):
+      self.calls.clear()
+      self.runs.clear()
+      self.codes = [(0, 1)] * 6
+      self.texts = ["worker", "VERDICT: FAIL\nwrong total", "first", mismatch,
+                    "second", verdict]
+      checks.deterministic_gate = mock.AsyncMock(return_value=gate)
+      with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1"):
+        answer = asyncio.run(serve.solve(FakeSession()))
+      self.assertEqual(len(self.runs), 6)
+      self.assertIn("expected 8", self.runs[4])
+      self.assertIn("wrong total", self.runs[5])
+      if verdict == mismatch:
+        self.assertEqual((answer, self.calls), ("worker", ["save", "rollback"]))
+      else:
+        self.assertEqual((answer, self.calls), ("second", ["save"]))
 
   def test_failed_checkpoint_skips_repair(self):
     with mock.patch.object(tournament, "checkpoint_workspace", return_value=-1):

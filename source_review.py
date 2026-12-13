@@ -104,16 +104,21 @@ def reconcile(paths, raw, interrupted):
     raise ValueError("ledger too large")
   sources = set(paths[:200])
   rows, done, covered, partial = [], set(), set(), set()
+  seen = set()
   invalid = 0
   for line in raw.decode("utf8", errors="replace").splitlines():
+    source = None
     try:
       obj = json.loads(line)
-      source, status = obj["source"], obj["status"]
+      source = obj["source"]
+      status = obj["status"]
       if source not in sources:
         raise ValueError
       if status == "done":
         done.add(source)
         continue
+      # A later entry reopens the source until the reviewer confirms it again.
+      done.discard(source)
       if status == "governing":
         fields = ("clause", "scope", "requirement", "value", "evidence")
       elif status in ("excluded", "unresolved"):
@@ -122,18 +127,51 @@ def reconcile(paths, raw, interrupted):
         raise ValueError
       if not all(isinstance(obj[k], str) and obj[k].strip() for k in fields):
         raise ValueError
-      rows.append({k: obj[k] for k in ("source", "status", *fields)})
+      row = {k: obj[k] for k in ("source", "status", *fields)}
+      key = tuple(row.values())
+      if key not in seen:
+        rows.append(row)
+        seen.add(key)
       covered.add(source)
       if status == "unresolved":
         partial.add(source)
     except (KeyError, TypeError, ValueError):
       invalid += 1
+      if isinstance(source, str) and source in sources:
+        partial.add(source)
+  excluded = {r["source"] for r in rows if r["status"] == "excluded"}
+  partial.update(r["source"] for r in rows
+                 if r["status"] == "governing" and r["source"] in excluded)
   pending = sorted((sources - (covered & done)) | partial)
   summary = dict(sources=len(sources), pending=pending, invalid=invalid,
                  truncated=len(paths) > 200, interrupted=interrupted,
                  obligations=sum(r["status"] == "governing" for r in rows))
   text = "\n".join(json.dumps(row, ensure_ascii=False) for row in [summary, *rows])
   return summary, text
+
+
+def merge_recovery(summary, ledger, raw, interrupted):
+  """Only a separately completed review may close a pending source."""
+  extra, text = reconcile(summary["pending"], raw, interrupted)
+  closed = set(summary["pending"]) - set(extra["pending"])
+  rows = {}
+  for block in (ledger, text):
+    for line in block.splitlines()[1:]:
+      row = json.loads(line)
+      if row["source"] in closed and row["status"] == "unresolved":
+        continue
+      rows[line] = row
+  # An exclusion cannot silently supersede an earlier applicable clause.
+  exclusions = {r["source"] for r in rows.values() if r["status"] == "excluded"}
+  governing = [r["source"] for r in rows.values() if r["status"] == "governing"]
+  pending = set(extra["pending"]) | (exclusions & set(governing))
+  merged = dict(summary, pending=sorted(pending), obligations=len(governing),
+                invalid=summary["invalid"] + extra["invalid"],
+                interrupted=summary["interrupted"] or interrupted, recovered=len(closed - pending))
+  result = "\n".join([json.dumps(merged), *rows])
+  if len(result.encode()) > MAX_BYTES:
+    raise ValueError("combined ledger too large")
+  return merged, result
 
 
 async def inventory(session):

@@ -523,6 +523,12 @@ _FAILURE_LINE = re.compile(
     re.I,
 )
 _NEGATED_FAILURE = re.compile(r"\b(?:0|no|without)\s+[*_]*$", re.I)
+_COVERAGE = re.compile(r"^\s*REQUIRED COVERAGE:\s*([0-9]{1,12})\s*/\s*([0-9]{1,12})\b", re.I)
+_MISMATCH = re.compile(r"^\s*(?:[-*]\s+)?MISMATCH:\s*(?!none\b|0\s*$)\S", re.I)
+
+
+def has_mismatch(text: str) -> bool:
+  return any(_MISMATCH.match(line) for line in text.splitlines())
 
 
 def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
@@ -538,6 +544,11 @@ def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
     return "FAIL", text[matches[-1].end():].strip()
   defects = []
   for line in text.splitlines():
+    coverage = _COVERAGE.match(line)
+    if (_MISMATCH.match(line) or
+        (coverage and int(coverage[1]) != int(coverage[2]))):
+      defects.append(line.strip())
+      continue
     defect = _FAILURE_LINE.match(line)
     if defect and not _NEGATED_FAILURE.search(defect.group("check") or ""):
       defects.append(line.strip())
