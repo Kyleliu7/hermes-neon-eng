@@ -978,6 +978,25 @@ class PromptsV4Test(unittest.TestCase):
 
 
 class LoggingWiringTest(VerifierTest):
+  def test_record_review_audits_without_worker_conclusions(self):
+    session = FakeSession()
+    session.instruction = "Verify compliance. Save the decision as /output/result.pdf."
+    with mock.patch.dict(os.environ, ENABLE_SOURCE_REVIEW="0"):
+      self.run_flow(session, ["WORKER-CONCLUSION", "VERDICT: FAIL\n1. Unsupported approval", "fixed"])
+    worker, verifier, repair = self.runs
+    for text in (worker, verifier, repair):
+      self.assertIn(source_review.DECISION_CHECK.strip(), text)
+    self.assertNotIn("WORKER-CONCLUSION", verifier)
+    self.assertIn(source_review.DECISION_AUDIT.strip(), verifier)
+    self.assertNotIn(source_review.DECISION_AUDIT.strip(), repair)
+
+  def test_ordinary_verification_keeps_worker_context(self):
+    self.run_flow(FakeSession(), ["WORKER-CONTEXT", "VERDICT: PASS"])
+    self.assertIn("WORKER-CONTEXT", self.runs[1])
+    for text in self.runs:
+      self.assertNotIn(source_review.DECISION_CHECK.strip(), text)
+      self.assertNotIn(source_review.DECISION_AUDIT.strip(), text)
+
   test_parse_verdict = test_skips = test_pass_does_not_repair = None
   test_parse_verdict_with_defects_and_failure_summaries = None
   test_contradictory_pass_triggers_repair = None

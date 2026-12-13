@@ -720,7 +720,7 @@ async def solve(session: taskbridge.Session) -> str:
                                    and not tournament_enabled(session))):
         source_note, ledger = await review_sources(session, relay, pathlib.Path(scratch), amap)
         if memo_review:
-          amap += source_note
+          amap += source_note + source_review.DECISION_CHECK
       enabled = full and os.environ.get("ENABLE_REGISTER_SCAN") == "1"
       registers = set(REGISTER_NAME.findall(session.instruction.lower())) if enabled else set()
       target = registers.pop() if len(registers) == 1 and session.workdir not in ("", "/") else ""
@@ -1123,6 +1123,11 @@ async def verify(
   if session.cancelled.is_set() or remaining() <= VERIFY_MIN_REMAINING_SEC:
     return ""
   summary = worker.answer or session.final_message
+  review_map = amap
+  if source_review.is_record_review(session.instruction):
+    # Keep the worker's conclusions out of the independent evidence review.
+    summary = ""
+    review_map += source_review.DECISION_AUDIT
   cap = min(int(remaining() * VERIFY_SHARE), VERIFY_MAX_SEC)
   home = scratch / "verifier"
   prepare_home(home, session, relay, "verifier")
@@ -1131,7 +1136,7 @@ async def verify(
         session,
         relay,
         home,
-        prompts.verifier_instruction(session.instruction, summary, amap),
+        prompts.verifier_instruction(session.instruction, summary, review_map),
         cap_sec=cap,
     )
   if turn_failed(done, review):
