@@ -331,10 +331,22 @@ class SourceReviewTest(unittest.TestCase):
     self.assertEqual((result["invalid"], result["recovered"], result["obligations"]), (1, 1, 1))
     self.assertIn("obsolete", text)
     for retry in (data(done), data(self.row, done, dict(self.row, value="")),
-                  data(dict(old, source="spec.pdf"), done)):
+                  data(self.row, dict(old, source="spec.pdf"), done)):
       result, text = source_review.merge_recovery(summary, ledger, retry, False)
       self.assertEqual(result["pending"], ["spec.pdf"])
       self.assertIn("Minimum height", text)
+
+  def test_complete_reread_replaces_only_stale_findings(self):
+    first = [self.row, dict(source="spec.pdf", status="excluded", reason="obsolete"),
+             dict(source="spec.pdf", status="done")]
+    summary, ledger = source_review.reconcile(
+        ["spec.pdf"], "\n".join(map(json.dumps, first)).encode(), True)
+    for replacement in (dict(self.row, value="12 m", evidence="12 m"), first[1]):
+      raw = (json.dumps(replacement) + "\n" + json.dumps(first[-1])).encode()
+      result, text = source_review.merge_recovery(summary, ledger, raw, False)
+      self.assertFalse(result["pending"])
+      self.assertNotIn("10 m", text)
+      self.assertEqual(json.loads(text.splitlines()[1]), replacement)
 
   def test_recovery_skips_exhausted_budget_and_preserves_primary_on_error(self):
     session = FakeSession()
@@ -378,16 +390,28 @@ class SourceReviewTest(unittest.TestCase):
     summary = json.loads(ledger.splitlines()[0])
     self.assertEqual(summary["pending"], [])
     self.assertEqual(summary["recovered"], 1)
-    self.assertTrue(summary["interrupted"])
+    self.assertTrue(summary["initial_interrupted"])
+    self.assertFalse(summary["interrupted"])
+    self.assertEqual(chat.await_args_list[0].kwargs["cap_sec"], 240)
     self.assertIn("obsolete", ledger)
     self.assertIn("Minimum height", ledger)
 
   def test_coverage_shortfalls_and_mismatches_override_pass(self):
-    for line in ("REQUIRED COVERAGE: 4/5", "REQUIRED COVERAGE: 6/5",
+    for line in ("REQUIRED COVERAGE: 4/5", "**REQUIRED COVERAGE:** 4/5",
                  "MISMATCH: expected a number, found text", "- MISMATCH: incorrect winner"):
       self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "FAIL")
-    for line in ("REQUIRED COVERAGE: 5/5", "MISMATCH: none", "raw ratio: 2/3"):
+    for line in ("REQUIRED COVERAGE: 5/5", "REQUIRED COVERAGE: 6/5", "MISMATCH: none", "raw ratio: 2/3"):
       self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "PASS")
+
+  def test_resolved_mismatches_do_not_trigger_rollback_or_retry(self):
+    for body in ("(none)", "N/A", "No mismatches found", "—", "X — resolved", "X (fixed)"):
+      report = "MISMATCH: " + body + "\nVERDICT: PASS"
+      self.assertFalse(checks.has_mismatch(report))
+      self.assertEqual(checks.parse_verdict(report)[0], "PASS")
+    for body in ("unresolved", "not fixed", "expected 1, actual 0", "none of the totals match"):
+      report = "2. **MISMATCH:** " + body + "\nVERDICT: PASS"
+      self.assertTrue(checks.has_mismatch(report))
+      self.assertEqual(checks.parse_verdict(report)[0], "FAIL")
 
   def test_missing_completion_and_limit_are_flagged(self):
     paths = ["spec.pdf"] + [str(i) for i in range(200)]

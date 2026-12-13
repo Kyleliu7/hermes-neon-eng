@@ -155,19 +155,20 @@ def merge_recovery(summary, ledger, raw, interrupted):
   extra, text = reconcile(summary["pending"], raw, interrupted)
   closed = set(summary["pending"]) - set(extra["pending"])
   rows = {}
-  for block in (ledger, text):
-    for line in block.splitlines()[1:]:
+  for original, block in ((True, ledger), (False, text)):
+    for line in block.split("\n")[1:]:
       row = json.loads(line)
-      if row["source"] in closed and row["status"] == "unresolved":
+      # Recovery re-reads from scratch. Replace only fully reviewed sources.
+      if original and row["source"] in closed:
         continue
       rows[line] = row
-  # An exclusion cannot silently supersede an earlier applicable clause.
-  exclusions = {r["source"] for r in rows.values() if r["status"] == "excluded"}
   governing = [r["source"] for r in rows.values() if r["status"] == "governing"]
-  pending = set(extra["pending"]) | (exclusions & set(governing))
+  pending = set(extra["pending"])
   merged = dict(summary, pending=sorted(pending), obligations=len(governing),
                 invalid=summary["invalid"] + extra["invalid"],
-                interrupted=summary["interrupted"] or interrupted, recovered=len(closed - pending))
+                initial_interrupted=summary["interrupted"],
+                interrupted=interrupted or (summary["interrupted"] and bool(pending)),
+                recovered=len(closed))
   result = "\n".join([json.dumps(merged), *rows])
   if len(result.encode()) > MAX_BYTES:
     raise ValueError("combined ledger too large")

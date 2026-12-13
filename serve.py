@@ -697,11 +697,13 @@ async def review_sources(session, relay, scratch, amap):
     prepare_home(home, session, relay, "sources")
     cap = min(session.time_left() * .12,
               taskbridge.positive_int(os.environ.get("SOURCE_REVIEW_SEC"), 300))
+    # Leave enough time for recovery even if the first review times out.
+    reserve = min(60, cap * .25) if cap >= 200 and len(paths) > 1 else 0
     deadline = time.monotonic() + cap
     with keep_final(session):
       done, events = await chat(
           session, relay, home, source_review.instruction(session.instruction, amap),
-          cap_sec=cap,
+          cap_sec=cap - reserve,
       )
     if session.cancelled.is_set():
       return "", ""

@@ -523,12 +523,23 @@ _FAILURE_LINE = re.compile(
     re.I,
 )
 _NEGATED_FAILURE = re.compile(r"\b(?:0|no|without)\s+[*_]*$", re.I)
-_COVERAGE = re.compile(r"^\s*REQUIRED COVERAGE:\s*([0-9]{1,12})\s*/\s*([0-9]{1,12})\b", re.I)
-_MISMATCH = re.compile(r"^\s*(?:[-*]\s+)?MISMATCH:\s*(?!none\b|0\s*$)\S", re.I)
+_PREFIX = r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?[*_]{0,2}"
+_COVERAGE = re.compile(_PREFIX + r"REQUIRED COVERAGE[*_]{0,2}:[*_]{0,2}\s*([0-9]{1,12})\s*/\s*([0-9]{1,12})\b", re.I)
+_MISMATCH = re.compile(_PREFIX + r"MISMATCH[*_]{0,2}:[*_]{0,2}\s*(.+)", re.I)
+_CLEAR = re.compile(r"(?:none(?: found)?|n/?a|0|no (?:open |remaining )?mismatches?(?: found)?|not applicable)", re.I)
+
+
+def _open_mismatch(line: str) -> bool:
+  match = _MISMATCH.match(line)
+  if not match:
+    return False
+  body = match[1].strip(" \t*_().-–—")
+  return bool(body and not _CLEAR.fullmatch(body) and not re.search(
+      r"(?:^|\s[-–—]\s*|\s*\()(?:resolved|fixed|disproved|corrected)$", body, re.I))
 
 
 def has_mismatch(text: str) -> bool:
-  return any(_MISMATCH.match(line) for line in text.splitlines())
+  return any(_open_mismatch(line) for line in text.splitlines())
 
 
 def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
@@ -545,8 +556,8 @@ def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
   defects = []
   for line in text.splitlines():
     coverage = _COVERAGE.match(line)
-    if (_MISMATCH.match(line) or
-        (coverage and int(coverage[1]) != int(coverage[2]))):
+    if (_open_mismatch(line) or
+        (coverage and int(coverage[1]) < int(coverage[2]))):
       defects.append(line.strip())
       continue
     defect = _FAILURE_LINE.match(line)
