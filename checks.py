@@ -336,7 +336,10 @@ try:
   fields = populated_fields(checked_paths)
 except Exception:
   fields = {}
-print(json.dumps({"checked": len(checked_paths), "complete": bool(checked_paths) and not skipped, "checked_paths": checked_paths, "defects": defects, "populated_fields": fields}))
+report = {"checked": len(checked_paths), "complete": bool(checked_paths) and not skipped, "checked_paths": checked_paths, "defects": defects}
+# Truncated output fails the whole gate, so the field map yields to the report.
+full = json.dumps({**report, "populated_fields": fields})
+print(full if len(full) < 90_000 else json.dumps(report))
 '''
 
 

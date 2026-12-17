@@ -2699,6 +2699,16 @@ class PopulatedFieldsTest(unittest.TestCase):
     bad = b"id,alpha,beta\na,nan,#REF!\n"
     self.assertEqual(self.repair({"t.csv": bad}, {"t.csv": b"id,alpha,beta\na,,\n"}), "")
 
+  def test_field_map_is_bounded_in_serialized_size(self):
+    with tempfile.TemporaryDirectory() as d:
+      doc = json.dumps({f"{chr(233) * 70}{i}": [1] for i in range(40)})
+      paths = [pathlib.Path(d) / f"{i}.json" for i in range(20)]
+      for path in paths:
+        path.write_text(doc, encoding="utf-8")
+      fields = engineering_audit.populated_fields(paths)
+    self.assertTrue(fields)
+    self.assertLess(len(json.dumps(fields)), engineering_audit.MAX_FIELD_BYTES + 1000)
+
   def test_malformed_field_map_is_ignored(self):
     out = checks.parse_gate_output(json.dumps(
         {"checked": 1, "checked_paths": ["a"], "defects": [], "populated_fields": {"a": 3}}))

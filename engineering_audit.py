@@ -101,7 +101,7 @@ def expand_deliverables(paths):
       yield path, path, None
 
 
-MAX_FIELD_TABLES, MAX_FILE_TABLES = 200, 40
+MAX_FIELD_BYTES, MAX_FILE_TABLES = 30_000, 40
 UNFILLED = re.compile(r"(?i)\s*(?:[-+]?(?:nan|inf|infinity)|#(?:ref!|div/0!|value!|name\?|n/a|num!|null!))?\s*")
 
 
@@ -182,9 +182,10 @@ def populated_fields(paths):
     if len(tables) > MAX_FILE_TABLES:
       rows, total, widest = zip(*tables.values())
       tables = {"": [sum(rows), sum(total), max(widest)]}
-    if used + len(tables) > MAX_FIELD_TABLES:
-      break
-    used += len(tables)
+    size = len(json.dumps({str(path): tables}))
+    if used + size > MAX_FIELD_BYTES:
+      continue
+    used += size
     result[str(path)] = tables
   return result
 
