@@ -526,7 +526,7 @@ def parse_gate_output(output: str) -> GateOutcome:
           outcome.truncated = payload.get("truncated") is True
           outcome.identities_complete = payload.get("identities_complete", True) is True
           raw = payload.get("populated_fields")
-          outcome.fields_complete = ((raw is None or outcome.populated_fields == raw)
+          outcome.fields_complete = (raw is not None and outcome.populated_fields == raw
                                      and payload.get("fields_complete", True) is True)
           gaps = payload.get("unmeasured")
           if isinstance(gaps, list):

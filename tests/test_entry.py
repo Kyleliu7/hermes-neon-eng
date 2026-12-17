@@ -1104,7 +1104,7 @@ class LoggingWiringTest(VerifierTest):
         self.logs.append(t)
     s = S()
     self.assertEqual(asyncio.run(self.old[3](s, 5)),
-                     checks.GateOutcome(True, {"/output/a"}, [], 7))
+                     checks.GateOutcome(True, {"/output/a"}, [], 7, fields_complete=False))
     self.assertIn("checks.py: checked 7 files, 0 defects", s.logs)
     for status in ({"exit_code": 1}, {"timed_out": True}, {"truncated": True},
                    {"output": '{"checked": 0, "checked_paths": [], "defects": "bad"}'}):
@@ -2762,6 +2762,19 @@ class HydrogenReadinessTest(unittest.TestCase):
     self.assertNotEqual(key("a: recalculation unchanged after perturbing B2"),
                         key("a: recalculation unchanged after perturbing B3"))
 
+  def test_identity_survives_renumbering_and_line_cuts(self):
+    wall = lambda i: f"/o/m.ifc: IfcWall #{i}: no tessellatable Body (bad face {i})"
+    self.assertEqual(rejected(outcome([wall(10), wall(11)]), outcome([wall(57)])), "")
+    self.assertIn("increased", rejected(outcome([wall(10)]), outcome([wall(57), wall(58)])))
+    long = lambda n: f"/o/m.ifc: scale mismatch: bounds ({', '.join([str(n)] * 60)}) " + "tail " * 100
+    key = engineering_audit.defect_key
+    self.assertGreater(len(long(1)), 500)
+    self.assertEqual(key(long(1)), key(long(123456)))
+    report = engineering_audit.gate_report(1, True, ["a"], [long(7)] * 300, {})
+    parsed = checks.parse_gate_output(report)
+    self.assertTrue(parsed.truncated)
+    self.assertEqual(engineering_audit.defect_identities(parsed.defects), {key(long(1)): 300})
+
   def test_unreadable_member_does_not_hide_other_findings(self):
     bad = json.dumps({"items": [{"load": 1}, {"load": 2}], "total": 5})
     data = bytearray(zipped(**{"locked.json": "{}", "z.json": bad}))
@@ -2882,6 +2895,22 @@ class HydrogenReadinessTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "HTTP"):
               vision_mcp.ask_model(b"x", "image/png", "q")
         self.assertEqual(seen, [vision_mcp.MODEL_MAX_TOKENS] * calls)
+
+  def test_vision_call_renames_a_refused_output_limit(self):
+    seen = []
+
+    def fetch(request, *, timeout):
+      seen.append(json.loads(request.data))
+      if "max_tokens" in seen[-1]:
+        raise vision_mcp.urllib.error.HTTPError(
+            request.full_url, 400, "", {}, io.BytesIO(b"unsupported parameter: max_tokens"))
+      return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+    with (mock.patch.dict(os.environ, VISION_BASE_URL="http://g/v1"),
+          mock.patch.object(vision_mcp.urllib.request, "urlopen", side_effect=fetch)):
+      self.assertEqual(vision_mcp.ask_model(b"x", "image/png", "q"), "ok")
+    self.assertEqual(seen[-1]["max_completion_tokens"], vision_mcp.MODEL_MAX_TOKENS)
+    self.assertNotIn("max_tokens", seen[-1])
 
 
 if __name__ == "__main__":

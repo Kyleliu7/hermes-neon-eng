@@ -281,7 +281,6 @@ def ask_model(data: bytes, mime: str, question: str) -> str:
     raise ValueError("no vision model is configured (VISION_BASE_URL/MODEL_NAME)")
   body = {
       "model": model,
-      "max_tokens": MODEL_MAX_TOKENS,
       "messages": [{
           "role": "user",
           "content": [
@@ -296,6 +295,8 @@ def ask_model(data: bytes, mime: str, question: str) -> str:
           ],
       }],
   }
+  limit = "max_tokens"
+  body[limit] = MODEL_MAX_TOKENS
   request = urllib.request.Request(
       f"{base}/chat/completions",
       data=json.dumps(body).encode(),
@@ -307,16 +308,25 @@ def ask_model(data: bytes, mime: str, question: str) -> str:
   )
   deadline = time.monotonic() + MODEL_TIMEOUT_SEC
   timeout = MODEL_TIMEOUT_SEC
-  for wait in (*RETRY_BACKOFF_SEC, None):
+  waits = list(RETRY_BACKOFF_SEC)
+  while True:
     try:
       with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read())
       break
     except urllib.error.HTTPError as exc:
-      if (exc.code not in (429, 503) or wait is None
-          or deadline - time.monotonic() <= wait):
+      # Some endpoints refuse this name for the output limit and take the other.
+      if (exc.code == 400 and limit == "max_tokens" and exc.fp
+          and b"max_tokens" in exc.read(2000)):
+        del body[limit]
+        limit = "max_completion_tokens"
+        body[limit] = MODEL_MAX_TOKENS
+        request.data = json.dumps(body).encode()
+      elif (exc.code in (429, 503) and waits
+            and deadline - time.monotonic() > waits[0]):
+        time.sleep(waits.pop(0))
+      else:
         raise ValueError(f"vision model HTTP {exc.code}") from exc
-      time.sleep(wait)
       timeout = max(1, deadline - time.monotonic())
   try:
     content = payload["choices"][0]["message"]["content"]

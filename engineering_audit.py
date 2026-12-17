@@ -14,6 +14,8 @@ ARCHIVE_DEPTH, ARCHIVE_MEMBER_BYTES = 2, 50 * 1024 * 1024
 ARCHIVE_TOTAL_BYTES, ARCHIVE_TOTAL_MEMBERS = 50 * 1024 * 1024, 500
 RECALC_TOTAL_SEC, RECALC_CALL_SEC = 25.0, 6.0
 REPORT_LIMIT_BYTES, REPORT_LINE_CHARS = 85_000, 400
+# Shorter than any cut line, so full, grouped and parsed lines share a key.
+KEY_MESSAGE_CHARS = 150
 GROUP_SUFFIX = re.compile(r" \[\+(\d+) more like this\]$")
 SOURCE_SUFFIXES = {".ply", ".dxf", ".ifc", ".pdf", ".dwg", ".csv"}
 MAX_REGISTER_FINDINGS = 12
@@ -28,14 +30,17 @@ def tag_defect(path, message):
 
 def defect_key(line):
   """Stable category+path identity: embedded counts and sample lists are ignored."""
-  path, found, message = GROUP_SUFFIX.sub("", line)[:REPORT_LINE_CHARS].partition(": ")
+  path, found, message = GROUP_SUFFIX.sub("", line).partition(": ")
   if not found:
     path, message = "", path
   message = re.sub(r"pairs: \[.*", "pairs", message)
   message = re.sub(r"(Excel error|NaN/Inf value) .*? in ", r"\1 in ", message)
-  # Digits inside names, cell references, paths and #ids stay significant.
+  # A rewritten IFC renumbers its STEP ids; the exception text varies with them.
+  message = re.sub(r"#\d+", "#", message)
+  message = re.sub(r"(no tessellatable Body) \(.*", r"\1", message)
+  # Digits inside names, cell references and paths stay significant.
   message = re.sub(r"(?<![\w./#!$])-?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?![\w/])(?!\.\w)", "#", message)
-  return path, message
+  return path, message[:KEY_MESSAGE_CHARS]
 
 
 def defect_identities(lines):
