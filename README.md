@@ -85,7 +85,8 @@ handled by `taskbridge.py`.
   blank documents. Format repairs receive the original task alongside the defects.
   Zero nonempty files or skipped files due to scan limits are logged
   as incomplete coverage. This cannot infer every deliverable from prose.
-  Repairs roll back on new defect messages, lost checked paths or lost coverage.
+  Repairs roll back on new defect identities (path and category, ignoring counts), lost checked paths or lost coverage.
+  IFC AABB overlaps are advisory only. The serialized report stays within 85,000 bytes by grouping and capping defects.
 - **Verifier + repair loop:** on full tasks with > 600 s left (and `ENABLE_ENG_VERIFIER`
   not `0`), a fresh-context Hermes peer reviewer re-reads the inputs, inspects the saved
   deliverables, runs an independent `/tmp/verify_audit.py` and ends with `VERDICT: PASS|FAIL`
@@ -134,7 +135,7 @@ handled by `taskbridge.py`.
   server wired into Hermes's `mcp_servers` (server `viewer`, not `vision`, which would be stripped with Hermes's disabled `vision` toolset; tool `mcp__viewer__view_image`, with `tools.tool_search.enabled: off` so it is a direct tool). It reads
   small images through the relay. It renders PDF pages and crops or downsizes images in the task
   container before transferring a PNG of at most 2 MB. It sends the image to the declared `MODEL_NAME`
-  with a 240-second HTTP read timeout and reports gateway failures as MCP tool errors. The key comes
+  with a 240-second deadline, a 4096-token output cap, up to two retries on HTTP 429/503, and reports gateway failures as MCP tool errors. The key comes
   from the `${TASK_MODEL_API_KEY}` environment reference. Set `ENABLE_VISION_MCP=0` to disable the tool or
   `VISION_NATIVE_IMAGE=1` to include the image block in successful responses.
 - **Turn caps:** each stage gets its own `agent.max_turns`: worker/candidates/judge 220
@@ -144,9 +145,10 @@ handled by `taskbridge.py`.
   `NotImplementedError`/`SystemExit`.
 - **Snapshot-guarded repair:** before each repair turn the workspace files are copied to
   `/tmp/_repair_checkpoint`. A failed post-repair gate, additional defects, or a missing previously
-  checked non-empty file triggers rollback. So does a repair that clears two or more
-  populated fields in an existing `.csv`, `.json` or `.xlsx` table (also inside `.zip`)
-  beyond what deleted rows explain.
+  checked non-empty file triggers rollback. So does severe data loss in a `.csv`, `.json`
+  or `.xlsx` table (also inside `.zip`): at least three populated fields and 10% of the table
+  cleared beyond what deleted rows explain while hard defects do not decrease, or a measured
+  file or archive member emptied or removed.
 - **Playbook additions:** `view_image` for drawings, strict 3D rules (early end-to-end skeleton, no
   unrequested geometry, flush contact clashes in clearance checks unless contact is specified,
   >= 5% / 50 mm clearance, coordinates re-derived from the

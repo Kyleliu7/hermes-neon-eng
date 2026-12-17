@@ -22,6 +22,7 @@ import posixpath
 import shlex
 import sys
 import threading
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -32,6 +33,11 @@ MAX_REPLY = 30_000
 MAX_DIM = 2400
 PDF_DPI = 150
 MODEL_TIMEOUT_SEC = 240
+# Output cap per side call. Thinking tokens can count against it, so it leaves
+# room above the visible answer.
+MODEL_MAX_TOKENS = 4096
+# Waits before retrying a rate limit or overload, inside MODEL_TIMEOUT_SEC.
+RETRY_BACKOFF_SEC = (2, 6)
 PREP_TIMEOUT_SEC = 40
 IMAGE_MAGIC = (
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -275,6 +281,7 @@ def ask_model(data: bytes, mime: str, question: str) -> str:
     raise ValueError("no vision model is configured (VISION_BASE_URL/MODEL_NAME)")
   body = {
       "model": model,
+      "max_tokens": MODEL_MAX_TOKENS,
       "messages": [{
           "role": "user",
           "content": [
@@ -298,11 +305,19 @@ def ask_model(data: bytes, mime: str, question: str) -> str:
           "Authorization": f"Bearer {os.environ.get('VISION_API_KEY', '')}",
       },
   )
-  try:
-    with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT_SEC) as response:
-      payload = json.loads(response.read())
-  except urllib.error.HTTPError as exc:
-    raise ValueError(f"vision model HTTP {exc.code}") from exc
+  deadline = time.monotonic() + MODEL_TIMEOUT_SEC
+  timeout = MODEL_TIMEOUT_SEC
+  for wait in (*RETRY_BACKOFF_SEC, None):
+    try:
+      with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read())
+      break
+    except urllib.error.HTTPError as exc:
+      if (exc.code not in (429, 503) or wait is None
+          or deadline - time.monotonic() <= wait):
+        raise ValueError(f"vision model HTTP {exc.code}") from exc
+      time.sleep(wait)
+      timeout = max(1, deadline - time.monotonic())
   try:
     content = payload["choices"][0]["message"]["content"]
     if isinstance(content, list):

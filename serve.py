@@ -1011,9 +1011,9 @@ async def reject_repair(
     reason = "previously checked non-empty files are missing from the gate"
   elif before.complete and not after.complete:
     reason = "gate coverage decreased"
-  elif len(after.hard_defects) > len(before.hard_defects):
-    reason = f"defects increased ({len(before.hard_defects)} -> {len(after.hard_defects)})"
-  elif set(after.hard_defects) - set(before.hard_defects):
+  elif after.hard_count > before.hard_count:
+    reason = f"defects increased ({before.hard_count} -> {after.hard_count})"
+  elif checks.new_defects(before, after):
     reason = "new defect introduced"
   elif lost := checks.lost_fields(before, after):
     reason = lost
@@ -1089,7 +1089,8 @@ async def repair(
                                prompts.fix_instruction(before.defects, session.instruction))
       if fixed and enough(GATE_MIN_SEC):
         after = await checks.deterministic_gate(session, time.monotonic() - started)
-        if after.ok and set(after.hard_defects) == set(before.hard_defects):
+        if (after.ok and after.hard_count == before.hard_count
+            and set(after.hard_defects) == set(before.hard_defects)):
           await session.log("format repair resolved no reported defects")
           after = checks.GateOutcome()
     finally:
@@ -1114,7 +1115,7 @@ async def save_repair_checkpoint(session, baseline: checks.GateOutcome) -> bool:
 def review_cap(left, baseline, worker, task):
   """Spend more of the available review window on gaps or interacting outputs."""
   uncertain = (not worker.answer or baseline is None or not baseline.ok
-               or not baseline.complete or bool(baseline.defects))
+               or not baseline.complete or bool(baseline.hard_defects))
   multiple = len(checks.required_outputs(task)) > 1 or (
       baseline is not None and len(baseline.checked_paths) > 1)
   share = VERIFY_SHARE + (0.10 if uncertain else 0) + (0.05 if multiple else 0)
@@ -1208,7 +1209,7 @@ async def verify(
     )
     if fixed and remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
       after = await checks.deterministic_gate(session, time.monotonic() - started)
-      if (after.ok and 0 < len(after.hard_defects) <= len(baseline.hard_defects)
+      if (after.ok and 0 < after.hard_count <= baseline.hard_count
           and baseline.checked_paths <= after.checked_paths
           and budget.left > RECHECK_SEC and remaining() > FIX_MIN_SEC):
         await session.log("deliverable check after review: " + "; ".join(after.defects[:10]))

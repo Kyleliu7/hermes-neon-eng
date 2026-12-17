@@ -1975,7 +1975,7 @@ class VisionPreparationTest(unittest.TestCase):
                             (200, b'{"choices":[{"message":{"content":{}}}]}')):
       with self.subTest(status=status, payload=payload):
         def fetch(request, *, timeout):
-          self.assertEqual(timeout, 240)
+          self.assertLessEqual(timeout, 240)
           self.assertEqual(json.loads(request.data)["model"], "declared")
           if status != 200:
             raise vision_mcp.urllib.error.HTTPError(request.full_url, status, "", {}, None)
@@ -1984,6 +1984,7 @@ class VisionPreparationTest(unittest.TestCase):
                               VISION_BASE_URL="https://gateway.test/v1"),
               mock.patch.object(vision_mcp, "prepare_image", return_value=(PNG, "drawing")),
               mock.patch.object(vision_mcp.urllib.request, "urlopen", side_effect=fetch),
+              mock.patch.object(vision_mcp.time, "sleep"),
               mock.patch.object(vision_mcp, "send") as send):
           vision_mcp.call(7, {"name": "view_image", "arguments": {"path": "drawing.png"}})
         result = send.call_args.args[0]["result"]
@@ -2614,7 +2615,7 @@ def book(sheets):
 
 HEADER = ["id", "alpha", "beta"]
 FULL = [HEADER, ["a", 10, 2], ["b", 16, 1]]
-BLANKED = [HEADER, ["a", None, None], ["b", 16, 1]]
+BLANKED = [HEADER, ["a", None, None], ["b", None, 1]]
 UPDATED = [HEADER, ["a", 0, "=1+1"], ["b", 25, False]]
 TRIMMED = [HEADER, ["b", 16, 1]]
 
@@ -2687,7 +2688,7 @@ class PopulatedFieldsTest(unittest.TestCase):
                                 {"t.csv": table_files(cut)["t.csv"]}))
 
   def test_json_dropped_keys_and_renamed_sheets(self):
-    full = {"a": {"alpha": 1, "beta": 2}, "b": {"alpha": 3, "beta": 4}}
+    full = {"a": {"alpha": 1, "beta": 2, "gamma": 5}, "b": {"alpha": 3, "beta": 4}}
     cut = {"a": {}, "b": full["b"]}
     self.assertTrue(self.repair({"t.json": json.dumps(full).encode()},
                                 {"t.json": json.dumps(cut).encode()}))
@@ -2714,6 +2715,173 @@ class PopulatedFieldsTest(unittest.TestCase):
         {"checked": 1, "checked_paths": ["a"], "defects": [], "populated_fields": {"a": 3}}))
     self.assertTrue(out.ok)
     self.assertEqual(out.populated_fields, {})
+
+
+def run_gate(files, root=None):
+  """Real gate subprocess on `files`; returns (serialized bytes, outcome)."""
+  with tempfile.TemporaryDirectory() as scratch:
+    d = root or scratch
+    work = pathlib.Path(d) / "work"
+    work.mkdir(exist_ok=True)
+    for name, data in files.items():
+      (work / name).write_bytes(data)
+    script = pathlib.Path(d) / "gate.py"
+    script.write_text(checks.GATE_SCRIPT, encoding="utf-8")
+    out = subprocess.run([sys.executable, str(script), str(work), "3600"],
+                         capture_output=True, check=True, timeout=60).stdout.strip()
+  return out, checks.parse_gate_output(out.decode("utf-8"))
+
+
+def rejected(before, after):
+  """The real accept/reject decision: the rollback log, or "" when accepted."""
+  session = types.SimpleNamespace(workdir="/app", log=mock.AsyncMock())
+  with mock.patch.object(tournament, "rollback_workspace", mock.AsyncMock(return_value=1)):
+    accepted = asyncio.run(serve.reject_repair(session, before, after))
+  return "" if accepted is after else session.log.await_args.args[0]
+
+
+def outcome(defects=(), fields=None, **extra):
+  return checks.GateOutcome(True, {"a"}, list(defects), 1, True, fields or {}, **extra)
+
+
+class HydrogenReadinessTest(unittest.TestCase):
+
+  def test_clash_advisory_and_stable_defect_identity(self):
+    self.assertIn('[advisory] {count} candidate AABB clashes', checks.GATE_SCRIPT)
+    line = engineering_audit.tag_defect("/o/m.ifc", "[advisory] 10 candidate AABB clashes")
+    self.assertEqual(outcome([line]).hard_defects, [])
+    ten = "/o/a.json: 10 road/corridor and building polygon intersections"
+    two = ten.replace("10", "2")
+    self.assertEqual(rejected(outcome([ten, "/o/b.py: x"]), outcome([two])), "")
+    self.assertEqual(rejected(outcome(["m: 9 clashes, pairs: ['1/2']"]),
+                              outcome(["m: 3 clashes, pairs: ['4/5']"])), "")
+    for other in ("/o/c.json: 2 road/corridor and building polygon intersections", "/o/a.json: is empty"):
+      self.assertIn("new defect", rejected(outcome([ten]), outcome([other])))
+    key = engineering_audit.defect_key
+    self.assertNotEqual(key("/o/rev2.ifc: is empty"), key("/o/rev3.ifc: is empty"))
+    self.assertNotEqual(key("a: recalculation unchanged after perturbing B2"),
+                        key("a: recalculation unchanged after perturbing B3"))
+
+  def test_unreadable_member_does_not_hide_other_findings(self):
+    bad = json.dumps({"items": [{"load": 1}, {"load": 2}], "total": 5})
+    data = bytearray(zipped(**{"locked.json": "{}", "z.json": bad}))
+    for magic, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+      data[data.index(magic) + offset] |= 1  # encrypted flag
+    _, result = run_gate({"s.zip": bytes(data)})
+    self.assertTrue(result.ok)
+    self.assertTrue(any("locked.json: archive member is unreadable" in d for d in result.hard_defects))
+    self.assertTrue(any("expected 3" in d for d in result.defects))
+    self.assertTrue(result.fields_complete)
+    self.assertEqual(len(result.unmeasured), 1)
+
+  def test_archive_budget_is_shared_across_nesting(self):
+    inner = zipped(**{"a.txt": "x" * 40, "b.txt": "x" * 40})
+    with tempfile.TemporaryDirectory() as d:
+      path = pathlib.Path(d) / "s.zip"
+      path.write_bytes(zipped(**{"0.txt": "x" * 40, "n.zip": inner}))
+      for name, value in (("ARCHIVE_TOTAL_MEMBERS", 3), ("ARCHIVE_TOTAL_BYTES", len(inner) + 100)):
+        with self.subTest(name), mock.patch.object(engineering_audit, name, value):
+          problems, gaps = [], []
+          found = list(engineering_audit.expand_deliverables([path], problems))
+          self.assertEqual(len(found), 2)
+          self.assertEqual([p[2] for p in problems], [False])
+          engineering_audit.populated_fields([path], gaps)
+          self.assertIn(None, gaps)
+
+  def test_report_stays_within_bound_and_keeps_counts(self):
+    hard = [f"/o/{i % 3}.csv: row {i} holds NaN" for i in range(3000)]
+    hard += [f"/o/{chr(233) * 150}{i}: is empty" for i in range(400)]
+    paths = [f"/o/{i}.csv" for i in range(300)]
+    text = engineering_audit.gate_report(300, True, paths, hard + ["[advisory] a: b"] * 500, {})
+    self.assertLessEqual(len(text.encode()), 85_000)
+    result = checks.parse_gate_output(text)
+    self.assertTrue(result.ok and result.truncated and result.complete)
+    self.assertFalse(result.identities_complete)
+    self.assertEqual(result.hard_count, 3400)
+    self.assertEqual(result.checked_paths, set(paths))
+    self.assertTrue(result.hard_defects)
+    grouped = checks.parse_gate_output(engineering_audit.gate_report(1, True, ["a"], hard[:3000], {}))
+    self.assertTrue(grouped.identities_complete and grouped.truncated)
+    self.assertEqual(sum(engineering_audit.defect_identities(grouped.hard_defects).values()), 3000)
+    fewer = checks.parse_gate_output(engineering_audit.gate_report(1, True, ["a"], hard[:30], {}))
+    self.assertFalse(checks.new_defects(grouped, fewer))
+    huge = engineering_audit.gate_report(300, True, [p + "x" * 600 for p in paths], hard, {})
+    self.assertLessEqual(len(huge), 85_000)
+    self.assertFalse(checks.parse_gate_output(huge).complete)
+
+  def test_rollback_needs_severe_loss(self):
+    fields = lambda count, path="a": {path: {"": [20, count, 4]}}
+    before = outcome(["a: x", "a: is empty"], fields(40))
+    same = ["a: x", "a: is empty"]
+    self.assertEqual(rejected(before, outcome(same, fields(38))), "")
+    self.assertEqual(rejected(before, outcome(same, fields(37))), "")  # under 10%
+    self.assertIn("dropped", rejected(before, outcome(same, fields(30))))
+    self.assertEqual(rejected(before, outcome(["a: x"], fields(30))), "")
+    self.assertIn("dropped", rejected(before, outcome([], fields(0))))
+    self.assertIn("vanished", rejected(before, outcome(["a: x"], {})))
+    self.assertEqual(rejected(before, outcome(["a: x"], fields(40, "b"))), "")
+    for extra in ({"fields_complete": False}, {"unmeasured": {"a"}}):
+      self.assertEqual(rejected(before, outcome(["a: x"], {}, **extra)), "")
+
+  def test_removed_archive_member_is_vanished(self):
+    both = zipped(**{"a.csv": "x,y\n1,2\n", "b.csv": "x,y\n1,2\n"})
+    with tempfile.TemporaryDirectory() as d:
+      _, before = run_gate({"s.zip": both}, d)
+      _, after = run_gate({"s.zip": zipped(**{"a.csv": "x,y\n1,2\n"})}, d)
+    self.assertIn("vanished", rejected(before, after))
+
+  def test_recalculation_needs_finite_outputs_and_shares_deadline(self):
+    try:
+      import openpyxl
+    except ImportError:
+      self.skipTest("openpyxl unavailable")
+    with tempfile.TemporaryDirectory() as d:
+      path = pathlib.Path(d) / "c.xlsx"
+      path.write_bytes(book({"S": [[1, "=A1*2"]]}))
+      timeouts = []
+
+      def convert(args, *, timeout, **kwargs):
+        timeouts.append(timeout)
+        probe = pathlib.Path(args[-1])
+        (pathlib.Path(args[-2]) / probe.name).write_bytes(probe.read_bytes())
+
+      with mock.patch("shutil.which", return_value="soffice"), mock.patch("subprocess.run", convert):
+        # openpyxl writes no cached values, so both outputs are None.
+        self.assertEqual(engineering_audit.recalculation_probe(path), [])
+        self.assertEqual(len(timeouts), 2)
+        soon = engineering_audit.time.monotonic() + 2
+        engineering_audit.recalculation_probe(path, deadline=soon)
+        self.assertLessEqual(max(timeouts[2:]), 2)
+        engineering_audit.recalculation_probe(path, deadline=soon - 10)
+        self.assertEqual(len(timeouts), 4)
+
+  def test_review_budget_ignores_advisories(self):
+    worker = types.SimpleNamespace(answer="done")
+    cap = lambda defects: serve.review_cap(1000, outcome(defects), worker, "task")
+    self.assertEqual(cap(["[advisory] a: hint"]), cap([]))
+    self.assertGreater(cap(["a: broken"]), cap([]))
+
+  def test_vision_call_is_capped_and_retries_overload(self):
+    valid = b'{"choices":[{"message":{"content":"ok"}}]}'
+    for codes, calls, ok in (((429, 503), 3, True), ((429, 429, 429), 3, False), ((401,), 1, False)):
+      with self.subTest(codes):
+        seen = []
+
+        def fetch(request, *, timeout):
+          seen.append(json.loads(request.data)["max_tokens"])
+          if len(seen) <= len(codes):
+            raise vision_mcp.urllib.error.HTTPError(request.full_url, codes[len(seen) - 1], "", {}, None)
+          return io.BytesIO(valid)
+
+        with (mock.patch.dict(os.environ, VISION_BASE_URL="http://g/v1"),
+              mock.patch.object(vision_mcp.urllib.request, "urlopen", side_effect=fetch),
+              mock.patch.object(vision_mcp.time, "sleep")):
+          if ok:
+            self.assertEqual(vision_mcp.ask_model(b"x", "image/png", "q"), "ok")
+          else:
+            with self.assertRaisesRegex(ValueError, "HTTP"):
+              vision_mcp.ask_model(b"x", "image/png", "q")
+        self.assertEqual(seen, [vision_mcp.MODEL_MAX_TOKENS] * calls)
 
 
 if __name__ == "__main__":

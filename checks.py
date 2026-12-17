@@ -14,6 +14,8 @@ import re
 import shlex
 from typing import Callable
 
+from engineering_audit import defect_identities
+
 # Each check: answer text -> (possibly fixed answer, warning or "").
 Check = Callable[[str], tuple[str, str]]
 CHECKS: list[Check] = []
@@ -242,7 +244,7 @@ def check_ifc_geometry(path):
         bad.append(f"possible 1000x scale mismatch vs {source}: IFC world bounds (m) {low} to {high}; source bounds {limits}; {geometry_summary(path)}")
   count, pairs = spatial_pairs(boxes)
   if count:
-    bad.append(f"{count} candidate AABB clashes (including contact), pairs: {pairs}")
+    bad.append(f"[advisory] {count} candidate AABB clashes (including contact), pairs: {pairs}")
   if len(sizes) >= 5:
     median_size = statistics.median(sizes)
     span = math.dist(*bounds(centroids))
@@ -330,16 +332,15 @@ if ifc_paths and importlib.util.find_spec("ifcopenshell") is not None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
       break
-    defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC), sources)]
+    defects += [tag_defect(p, m) for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC), sources)]
 defects.extend(engineering_audit(checked_paths, workdir))
+gaps = []
 try:
-  fields = populated_fields(checked_paths)
+  fields, measured = populated_fields(checked_paths, gaps), True
 except Exception:
-  fields = {}
-report = {"checked": len(checked_paths), "complete": bool(checked_paths) and not skipped, "checked_paths": checked_paths, "defects": defects}
-# Truncated output fails the whole gate, so the field map yields to the report.
-full = json.dumps({**report, "populated_fields": fields})
-print(full if len(full) < 90_000 else json.dumps(report))
+  fields, measured = {}, False
+print(gate_report(len(checked_paths), bool(checked_paths) and not skipped, checked_paths, defects, fields,
+                  [g for g in gaps if g], measured and None not in gaps))
 '''
 
 
@@ -399,31 +400,63 @@ class GateOutcome:
   # {file: {sheet/key: [rows, populated fields, widest row]}}
   populated_fields: dict[str, dict[str, list[int]]] = field(default_factory=dict)
 
+  # Hard defects before grouping or capping; None when `defects` is all of them.
+  hard_total: int | None = None
+  truncated: bool = False
+  # False when some hard defect identities did not fit in the report.
+  identities_complete: bool = True
+  # False when `populated_fields` may omit files that still exist.
+  fields_complete: bool = True
+  unmeasured: set[str] = field(default_factory=set)
+
   @property
   def hard_defects(self) -> list[str]:
     """Defects that gate repairs; soft `[advisory]` hints are excluded."""
     return [d for d in self.defects if not d.startswith(ADVISORY_PREFIX)]
 
+  @property
+  def hard_count(self) -> int:
+    return len(self.hard_defects) if self.hard_total is None else self.hard_total
+
 
 ADVISORY_PREFIX = "[advisory]"
-# One cleared field can be a legitimate correction; two or more is data loss.
-MIN_LOST_FIELDS = 2
+# Automatic rollback is reserved for severe loss: this many cells and this share.
+SEVERE_LOST_FIELDS, SEVERE_LOST_SHARE = 3, 0.10
+
+
+def new_defects(before: GateOutcome, after: GateOutcome) -> bool:
+  """Tells whether a hard defect identity appeared or multiplied."""
+  # With identities hidden in `before`, only the hard count is comparable.
+  return before.identities_complete and bool(
+      defect_identities(after.hard_defects) - defect_identities(before.hard_defects))
 
 
 def lost_fields(before: GateOutcome, after: GateOutcome) -> str:
-  """Describes the first existing table that a repair blanked, or returns ""."""
+  """Describes severe data loss caused by a repair, or returns ""."""
+  improved = after.hard_count < before.hard_count
+  total = lambda tables: sum(t[1] for t in tables.values())
   for path, old in before.populated_fields.items():
     new = after.populated_fields.get(path)
+    had = total(old)
     if new is None:
+      renamed = any(name not in before.populated_fields and total(tables) >= had
+                    for name, tables in after.populated_fields.items())
+      if had and after.fields_complete and path not in after.unmeasured and not renamed:
+        return f"previously measured structured file vanished: {path}"
+      continue
+    if had >= SEVERE_LOST_FIELDS and not total(new):
+      return f"populated fields dropped in {path} ({had} -> 0)"
+    if improved:
       continue
     # Renamed, added or removed tables are compared as whole-file totals.
     if old.keys() != new.keys():
-      old, new = ({"": [sum(t[0] for t in side.values()), sum(t[1] for t in side.values()),
+      old, new = ({"": [sum(t[0] for t in side.values()), total(side),
                         max((t[2] for t in side.values()), default=0)]} for side in (old, new))
     for name, (rows, count, widest) in old.items():
       rows_after, count_after, _ = new[name]
       # Deleted rows can explain at most a full row of fields each.
-      if count - count_after - max(rows - rows_after, 0) * widest >= MIN_LOST_FIELDS:
+      lost = count - count_after - max(rows - rows_after, 0) * widest
+      if lost >= SEVERE_LOST_FIELDS and lost >= count * SEVERE_LOST_SHARE:
         label = f"{path} [{name}]" if name else path
         return f"populated fields dropped in {label} ({count} -> {count_after})"
   return ""
@@ -484,9 +517,21 @@ def parse_gate_output(output: str) -> GateOutcome:
         if (type(count) is int and isinstance(paths, list)
             and len(paths) <= count and all(isinstance(p, str) and p for p in paths)
             and isinstance(defects, list) and all(isinstance(d, str) for d in defects)):
-          return GateOutcome(True, set(paths), [d[:500] for d in defects], count,
-                             count > 0 and payload.get("complete", True) is True,
-                             _field_map(payload.get("populated_fields")))
+          outcome = GateOutcome(True, set(paths), [d[:500] for d in defects], count,
+                                count > 0 and payload.get("complete", True) is True,
+                                _field_map(payload.get("populated_fields")))
+          total = payload.get("hard_total")
+          if type(total) is int:
+            outcome.hard_total = max(total, len(outcome.hard_defects))
+          outcome.truncated = payload.get("truncated") is True
+          outcome.identities_complete = payload.get("identities_complete", True) is True
+          raw = payload.get("populated_fields")
+          outcome.fields_complete = ((raw is None or outcome.populated_fields == raw)
+                                     and payload.get("fields_complete", True) is True)
+          gaps = payload.get("unmeasured")
+          if isinstance(gaps, list):
+            outcome.unmeasured = {g for g in gaps if isinstance(g, str)}
+          return outcome
       except (ValueError, KeyError, TypeError):
         pass
       break

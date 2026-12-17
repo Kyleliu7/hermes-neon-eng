@@ -4,12 +4,88 @@ import io
 import json
 import math
 import re
+import time
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 ARCHIVE_DEPTH, ARCHIVE_MEMBER_BYTES = 2, 50 * 1024 * 1024
+# Cumulative per traversal, shared by every archive and nested archive.
+ARCHIVE_TOTAL_BYTES, ARCHIVE_TOTAL_MEMBERS = 50 * 1024 * 1024, 500
+RECALC_TOTAL_SEC, RECALC_CALL_SEC = 25.0, 6.0
+REPORT_LIMIT_BYTES, REPORT_LINE_CHARS = 85_000, 400
+GROUP_SUFFIX = re.compile(r" \[\+(\d+) more like this\]$")
 SOURCE_SUFFIXES = {".ply", ".dxf", ".ifc", ".pdf", ".dwg", ".csv"}
 MAX_REGISTER_FINDINGS = 12
+
+
+def tag_defect(path, message):
+  """Prefixes the path, keeping an advisory tag at the start of the line."""
+  if message.startswith("[advisory] "):
+    return f"[advisory] {path}: {message[11:]}"
+  return f"{path}: {message}"
+
+
+def defect_key(line):
+  """Stable category+path identity: embedded counts and sample lists are ignored."""
+  path, found, message = GROUP_SUFFIX.sub("", line)[:REPORT_LINE_CHARS].partition(": ")
+  if not found:
+    path, message = "", path
+  message = re.sub(r"pairs: \[.*", "pairs", message)
+  message = re.sub(r"(Excel error|NaN/Inf value) .*? in ", r"\1 in ", message)
+  # Digits inside names, cell references, paths and #ids stay significant.
+  message = re.sub(r"(?<![\w./#!$])-?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?![\w/])(?!\.\w)", "#", message)
+  return path, message
+
+
+def defect_identities(lines):
+  """Counts defects per identity, expanding grouped report lines."""
+  found = Counter()
+  for line in lines:
+    extra = GROUP_SUFFIX.search(line)
+    found[defect_key(line)] += 1 + (int(extra[1]) if extra else 0)
+  return found
+
+
+def gate_report(checked, complete, checked_paths, defects, fields, unmeasured=(), fields_complete=True):
+  """Serializes the gate report within REPORT_LIMIT_BYTES (json.dumps output is ASCII)."""
+  report = {"checked": checked, "complete": complete, "checked_paths": checked_paths, "defects": defects,
+            "hard_total": sum(not d.startswith("[advisory]") for d in defects),
+            "truncated": False, "identities_complete": True}
+  extras = {"populated_fields": fields, "unmeasured": list(unmeasured)[:50],
+            "fields_complete": fields_complete and len(unmeasured) <= 50}
+  full = json.dumps({**report, **extras})
+  if len(full) <= REPORT_LIMIT_BYTES:
+    return full
+  # Truncated output fails the whole gate, so the field map yields to the report.
+  omitted = {"fields_complete": False}
+  plain = json.dumps({**report, **omitted})
+  if len(plain) <= REPORT_LIMIT_BYTES:
+    return plain
+  groups = {}
+  for line in defects:
+    groups.setdefault((line.startswith("[advisory]"), defect_key(line)), []).append(line)
+  shown = list(checked_paths)
+  report.update(truncated=True, defects=[], checked_paths=shown)
+  # Paths are what rollback compares; drop them only if they alone overflow.
+  while shown and len(json.dumps({**report, **omitted})) > REPORT_LIMIT_BYTES - 8_000:
+    del shown[-max(1, len(shown) // 20):]
+    report["complete"] = False
+  size = len(json.dumps({**report, **omitted}))
+  # Hard defects first, so advisories are the first to be dropped.
+  for (advisory, _), lines in sorted(groups.items(), key=lambda item: item[0][0]):
+    line = lines[0][:REPORT_LINE_CHARS]
+    if len(lines) > 1:
+      line += f" [+{len(lines) - 1} more like this]"
+    cost = len(json.dumps(line)) + 2
+    if size + cost > REPORT_LIMIT_BYTES:
+      if not advisory:
+        report["identities_complete"] = False
+      continue
+    size += cost
+    report["defects"].append(line)
+  full = json.dumps({**report, **extras})
+  return full if len(full) <= REPORT_LIMIT_BYTES else json.dumps({**report, **omitted})
 
 
 def numeric(value):
@@ -77,22 +153,41 @@ def layout_audit(data):
   return [f"{count} road/corridor and building polygon intersections"] if count else []
 
 
-def expand_deliverables(paths):
-  """Yield (label, path_or_None, bytes_or_None) with archives unpacked in memory."""
+def expand_deliverables(paths, problems=None):
+  """Yield (label, path_or_None, bytes_or_None) with archives unpacked in memory.
+
+  A member that cannot be read or does not fit the shared traversal budget is
+  appended to `problems` as (label, message, is_defect); the others continue.
+  """
+  problems = [] if problems is None else problems
+  left = [ARCHIVE_TOTAL_BYTES, ARCHIVE_TOTAL_MEMBERS]
+
   def unpack(label, data, depth):
     try:
       archive = zipfile.ZipFile(io.BytesIO(data) if isinstance(data, bytes) else data)
     except Exception:
       return
+    skipped = 0
     for info in archive.infolist():
-      if info.is_dir() or info.file_size > ARCHIVE_MEMBER_BYTES:
+      if info.is_dir():
         continue
       name = Path(label) / info.filename
-      member = archive.read(info)
+      if info.file_size > min(ARCHIVE_MEMBER_BYTES, left[0]) or left[1] <= 0:
+        skipped += 1
+        continue
+      left[0] -= info.file_size
+      left[1] -= 1
+      try:
+        member = archive.read(info)
+      except Exception as e:
+        problems.append((str(name), f"archive member is unreadable ({e})", True))
+        continue
       if name.suffix.lower() == ".zip" and depth < ARCHIVE_DEPTH:
         yield from unpack(str(name), member, depth + 1)
       else:
         yield name, None, member
+    if skipped:
+      problems.append((label, f"{skipped} archive members exceed the audit budget and were not audited", False))
 
   for path in sorted(map(Path, paths)):
     if path.suffix.lower() == ".zip":
@@ -168,25 +263,35 @@ def file_tables(suffix, source, data):
   return tables
 
 
-def populated_fields(paths):
-  """Per file (and zip member), per sheet or top-level key: how much data is filled in."""
-  result, used = {}, 0
-  for path, source, data in expand_deliverables(paths):
+def populated_fields(paths, gaps=None):
+  """Per file (and zip member), per sheet or top-level key: how much data is filled in.
+
+  `gaps` collects files that exist but were not measured, so that they are not
+  mistaken for files a repair removed.
+  """
+  result, used, problems = {}, 0, []
+  gaps = [] if gaps is None else gaps
+  for path, source, data in expand_deliverables(paths, problems):
     suffix = path.suffix.lower()
     if suffix not in (".csv", ".json", ".geojson", ".xlsx"):
       continue
     try:
       tables = file_tables(suffix, source, data)
     except Exception:
+      gaps.append(str(path))
       continue
     if len(tables) > MAX_FILE_TABLES:
       rows, total, widest = zip(*tables.values())
       tables = {"": [sum(rows), sum(total), max(widest)]}
     size = len(json.dumps({str(path): tables}))
     if used + size > MAX_FIELD_BYTES:
+      gaps.append(str(path))
       continue
     used += size
     result[str(path)] = tables
+  for label, _, is_defect in problems:
+    # None marks an unknown set of skipped members.
+    gaps.append(label if is_defect else None)
   return result
 
 
@@ -236,8 +341,9 @@ def engineering_audit(paths, root):
     if items:
       tables.append((path, items))
 
-  delivered = set()
-  for path, source, data in expand_deliverables(paths):
+  delivered, problems = set(), []
+  recalc_deadline = time.monotonic() + RECALC_TOTAL_SEC
+  for path, source, data in expand_deliverables(paths, problems):
     delivered.add(path.name.lower())
     try:
       ext = path.suffix.lower()
@@ -251,7 +357,7 @@ def engineering_audit(paths, root):
             add_rows(path, (dict(zip(rows[0], row)) for row in rows[1:]))
         if data is not None:
           book.seek(0)
-        findings.extend(recalculation_probe(book, path))
+        findings.extend(recalculation_probe(book, path, recalc_deadline))
       elif ext in (".json", ".geojson", ".csv", ".md", ".txt"):
         content = (data.decode("utf-8-sig", "replace") if data is not None
                    else path.read_text(encoding="utf-8-sig", errors="replace"))
@@ -277,6 +383,8 @@ def engineering_audit(paths, root):
                 summaries.append((path, key, field or (next(iter(fields)) if len(fields)==1 else "value"), numeric(value)))
     except Exception:
       continue
+  for label, message, is_defect in problems:
+    findings.append(f"{label}: {message}" if is_defect else f"[advisory] {label}: {message}")
   if register:
     squash = lambda text: re.sub(r"[^a-z0-9]", "", text.lower())
     corpus = squash("\n".join(citations))
@@ -297,12 +405,14 @@ def engineering_audit(paths, root):
     if len(uncited) > MAX_REGISTER_FINDINGS:
       findings.append(f"[advisory] register: {len(uncited) - MAX_REGISTER_FINDINGS} more input files have no filename citation")
   return findings + table_audit(tables, summaries)
-def recalculation_probe(path, label=None):
+def recalculation_probe(path, label=None, deadline=None):
   """Exercise one simple same-sheet arithmetic dependency in private copies."""
   import shutil
   import subprocess
   import tempfile
-  if not shutil.which("soffice"):
+  if deadline is None:
+    deadline = time.monotonic() + RECALC_TOTAL_SEC
+  if not shutil.which("soffice") or deadline - time.monotonic() <= 0:
     return []
   import openpyxl
   label = label or path
@@ -330,18 +440,22 @@ def recalculation_probe(path, label=None):
             out.mkdir()
             outputs = []
             for i in range(2):
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                return []
               probe = root / f"probe{i}.xlsx"
               book.save(probe)
               subprocess.run(["soffice", "-env:UserInstallation=" + (root/"profile").as_uri(),
                               "--headless", "--convert-to", "xlsx", "--outdir", str(out), str(probe)],
-                             check=True, timeout=6, capture_output=True)
+                             check=True, timeout=min(RECALC_CALL_SEC, remaining), capture_output=True)
               cached = openpyxl.load_workbook(out/probe.name, data_only=True, read_only=True)
               try:
                 outputs.append(cached[sheet.title][cell.coordinate].value)
               finally:
                 cached.close()
               source.value += max(1, abs(source.value)/10)
-            if outputs[0] == outputs[1]:
+            # A missing, text or non-finite cache proves nothing about the formula.
+            if all(type(v) in (int, float) and math.isfinite(v) for v in outputs) and outputs[0] == outputs[1]:
               return [f"{label}/{sheet.title}!{cell.coordinate}: recalculation unchanged after perturbing {source.coordinate}"]
             return []
   finally:
