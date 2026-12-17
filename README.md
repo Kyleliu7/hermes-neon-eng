@@ -144,7 +144,9 @@ handled by `taskbridge.py`.
   `NotImplementedError`/`SystemExit`.
 - **Snapshot-guarded repair:** before each repair turn the workspace files are copied to
   `/tmp/_repair_checkpoint`. A failed post-repair gate, additional defects, or a missing previously
-  checked non-empty file triggers rollback.
+  checked non-empty file triggers rollback. So does a repair that clears two or more
+  populated fields in an existing `.csv`, `.json` or `.xlsx` table (also inside `.zip`)
+  beyond what deleted rows explain.
 - **Playbook additions:** `view_image` for drawings, strict 3D rules (early end-to-end skeleton, no
   unrequested geometry, flush contact clashes in clearance checks unless contact is specified,
   >= 5% / 50 mm clearance, coordinates re-derived from the

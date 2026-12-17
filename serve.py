@@ -650,39 +650,6 @@ async def register_stage(session, target: str, phase: str) -> str:
   return "\nAutomated register check unavailable. Review source coverage manually."
 
 
-async def recover_sources(session, relay, scratch, summary, ledger, deadline):
-  """Spend only unused review time on an isolated pass over unfinished inputs."""
-  pending = summary["pending"]
-  left = session.time_left()
-  if not pending or left is None or session.cancelled.is_set():
-    return summary, ledger
-  cap = min(120, deadline - time.monotonic(), left - 1050)
-  if cap < 45:
-    return summary, ledger
-  try:
-    await session.write_file(source_review.INVENTORY, json.dumps(pending))
-    await session.write_file(source_review.DRAFT, "")
-    home = scratch / "source_recovery"
-    prepare_home(home, session, relay, "sources")
-    prompt = source_review.instruction(session.instruction, "") + (
-        "\nThis is a recovery pass. The inventory now lists only unfinished sources. "
-        f"Missing or invalid fields in prior rows: {summary.get('missing_fields', {})}. "
-        "Re-read them from scratch. Prioritize broad coverage before detail. "
-        "Write a reason for every exclusion and mark done only after a full review.")
-    cap = min(cap, deadline - time.monotonic())
-    if cap < 45 or session.cancelled.is_set():
-      return summary, ledger
-    with keep_final(session):
-      done, events = await chat(session, relay, home, prompt, cap_sec=cap)
-    if not session.cancelled.is_set():
-      raw = await session.read_file(source_review.DRAFT)
-      return source_review.merge_recovery(
-          summary, ledger, raw, done.stopped or done.code != 0 or turn_failed(done, events))
-  except Exception as exc:
-    await session.log(f"source recovery unavailable: {type(exc).__name__}")
-  return summary, ledger
-
-
 async def review_sources(session, relay, scratch, amap):
   """Keep the preliminary checklist separate from the register generator."""
   if (os.environ.get("ENABLE_SOURCE_REVIEW", "1") != "1"
@@ -698,24 +665,16 @@ async def review_sources(session, relay, scratch, amap):
     prepare_home(home, session, relay, "sources")
     cap = min(session.time_left() * .12,
               taskbridge.positive_int(os.environ.get("SOURCE_REVIEW_SEC"), 300))
-    # Leave enough time for recovery even if the first review times out.
-    reserve = min(60, cap * .25) if cap >= 200 and len(paths) > 1 else 0
-    deadline = time.monotonic() + cap
     with keep_final(session):
       done, events = await chat(
           session, relay, home, source_review.instruction(session.instruction, amap),
-          cap_sec=cap - reserve,
+          cap_sec=cap,
       )
     if session.cancelled.is_set():
       return "", ""
     raw = await session.read_file(source_review.DRAFT)
     summary, ledger = source_review.reconcile(
         paths, raw, done.stopped or done.code != 0 or turn_failed(done, events))
-    if summary["pending"]:
-      summary, ledger = await recover_sources(session, relay, scratch, summary, ledger, deadline)
-      if session.cancelled.is_set():
-        return "", ""
-      await session.write_file(source_review.INVENTORY, json.dumps(paths[:200]))
     # The draft is scratch created by this session. Don't leave its unvalidated
     # content available as a shortcut for producing the submission.
     await session.write_file(source_review.DRAFT, "")
@@ -734,7 +693,7 @@ async def solve(session: taskbridge.Session) -> str:
 
   On a full engineering task, the deliverables are then checked without the
   model; if they have critical defects and time remains, Hermes gets one
-  guarded repair with a bounded follow-up for explicit mismatches.
+  targeted repair turn.
 
   Args:
     session: The active task session.
@@ -763,13 +722,6 @@ async def solve(session: taskbridge.Session) -> str:
         source_note, ledger = await review_sources(session, relay, pathlib.Path(scratch), amap)
         if memo_review:
           amap += source_note + source_review.DECISION_CHECK
-        elif ledger:
-          # Show gaps without anchoring the worker to the reviewer's conclusions.
-          pending = json.loads(ledger.splitlines()[0])["pending"]
-          if pending:
-            amap += (f"\nPreliminary review left {len(pending)} sources unresolved. "
-                     f"Check the originals in {source_review.INVENTORY}, especially these "
-                     f"untrusted filenames: {json.dumps(pending[:12])[:1600]}")
       enabled = full and os.environ.get("ENABLE_REGISTER_SCAN") == "1"
       registers = set(REGISTER_NAME.findall(session.instruction.lower())) if enabled else set()
       target = registers.pop() if len(registers) == 1 and session.workdir not in ("", "/") else ""
@@ -1059,10 +1011,12 @@ async def reject_repair(
     reason = "previously checked non-empty files are missing from the gate"
   elif before.complete and not after.complete:
     reason = "gate coverage decreased"
-  elif len(after.defects) > len(before.defects):
-    reason = f"defects increased ({len(before.defects)} -> {len(after.defects)})"
-  elif set(after.defects) - set(before.defects):
+  elif len(after.hard_defects) > len(before.hard_defects):
+    reason = f"defects increased ({len(before.hard_defects)} -> {len(after.hard_defects)})"
+  elif set(after.hard_defects) - set(before.hard_defects):
     reason = "new defect introduced"
+  elif lost := checks.lost_fields(before, after):
+    reason = lost
   else:
     return after
   restored = await tournament.rollback_workspace(session, session.workdir)
@@ -1110,7 +1064,7 @@ async def repair(
     started: float,
     budget: RepairBudget,
 ) -> checks.GateOutcome:
-  """Runs the gate and at most one guarded turn to fix defects."""
+  """Runs the gate and at most two guarded turns to fix defects."""
 
   def enough(seconds: float) -> bool:
     left = session.time_left()
@@ -1119,27 +1073,31 @@ async def repair(
   if not enough(GATE_MIN_SEC):
     return checks.GateOutcome()
   before = await checks.deterministic_gate(session, time.monotonic() - started)
-  if not before.ok or not before.defects:
-    return before
-  await session.log("deliverable check: " + "; ".join(before.defects[:10]))
-  if not enough(FIX_MIN_SEC):
-    return before
-  fix_home = home.parent / "fix"
-  prepare_home(fix_home, session, relay, "repair")
-  if not await save_repair_checkpoint(session, before) or not enough(FIX_MIN_SEC):
-    return before
-  after = checks.GateOutcome()
-  try:
-    fixed = await budget.run(session, relay, fix_home,
-                             prompts.fix_instruction(before.defects, session.instruction))
-    if fixed and enough(GATE_MIN_SEC):
-      after = await checks.deterministic_gate(session, time.monotonic() - started)
-      if after.ok and set(after.defects) == set(before.defects):
-        await session.log("format repair resolved no reported defects")
-        after = checks.GateOutcome()
-  finally:
-    outcome = await reject_repair(session, before, after)
-  return outcome
+  for _ in range(2):
+    if not before.ok or not before.hard_defects:
+      return before
+    await session.log("deliverable check: " + "; ".join(before.defects[:10]))
+    if not enough(FIX_MIN_SEC):
+      return before
+    fix_home = home.parent / "fix"
+    prepare_home(fix_home, session, relay, "repair")
+    if not await save_repair_checkpoint(session, before) or not enough(FIX_MIN_SEC):
+      return before
+    after = checks.GateOutcome()
+    try:
+      fixed = await budget.run(session, relay, fix_home,
+                               prompts.fix_instruction(before.defects, session.instruction))
+      if fixed and enough(GATE_MIN_SEC):
+        after = await checks.deterministic_gate(session, time.monotonic() - started)
+        if after.ok and set(after.hard_defects) == set(before.hard_defects):
+          await session.log("format repair resolved no reported defects")
+          after = checks.GateOutcome()
+    finally:
+      outcome = await reject_repair(session, before, after)
+    if outcome is not after or not outcome.ok:
+      return outcome
+    before = outcome
+  return before
 
 
 async def save_repair_checkpoint(session, baseline: checks.GateOutcome) -> bool:
@@ -1163,54 +1121,6 @@ def review_cap(left, baseline, worker, task):
   return max(0, int(min(left * share, VERIFY_MAX_SEC, left - REPAIR_MIN_SEC)))
 
 
-async def recheck_repair(session, relay, scratch, started, budget, candidate, fixed, report, amap):
-  """Allow one focused correction for an explicit mismatch, within the original budget."""
-  def available(seconds):
-    left = session.time_left()
-    return not session.cancelled.is_set() and (left is None or left > seconds)
-
-  failed = checks.GateOutcome()
-  for attempt in range(2):
-    home = scratch / ("recheck" if not attempt else "final_recheck")
-    try:
-      prepare_home(home, session, relay, "verifier")
-    except OSError as exc:
-      await session.log(f"repair recheck unavailable: {type(exc).__name__}")
-      return fixed, failed
-    audit = await budget.run(
-        session, relay, home,
-        prompts.recheck_instruction(session.instruction, report,
-                                    "" if candidate.checked_paths else fixed.answer, amap),
-        limit=RECHECK_SEC,
-    )
-    result = checks.parse_verdict(audit.answer)[0] if audit else "UNKNOWN"
-    await session.log(f"repair recheck: {result}")
-    if audit:
-      await session.log("recheck evidence: " + clip(audit.answer, REPORT_LOG_CHARS))
-    if result == "FAIL" and not attempt and checks.has_mismatch(audit.answer):
-      if budget.left < RECHECK_SEC + 90 or not available(REPAIR_MIN_SEC):
-        return fixed, failed
-      report += "\nAdditional recheck findings:\n" + audit.answer
-      fixed = await budget.run(
-          session, relay, scratch / "repair",
-          prompts.focused_correction(session.instruction, report, amap),
-          reserve=RECHECK_SEC, limit=180)
-      if not fixed:
-        return None, failed
-    elif result != "PASS":
-      return fixed, failed
-    if not available(GATE_MIN_SEC):
-      return fixed, failed
-    final = await checks.deterministic_gate(session, time.monotonic() - started)
-    if (not final.ok or final.defects or not candidate.checked_paths <= final.checked_paths
-        or (candidate.complete and not final.complete)):
-      return fixed, failed
-    if result == "PASS":
-      return fixed, final
-    candidate = final
-  return fixed, failed
-
-
 async def verify(
     session: taskbridge.Session,
     relay: taskbridge.Relay,
@@ -1221,7 +1131,7 @@ async def verify(
     baseline: checks.GateOutcome | None = None,
     budget: RepairBudget | None = None,
 ) -> str:
-  """Runs peer review, guarded repair and at most one focused correction.
+  """Runs a fresh-context peer review and at most one repair turn on FAIL.
 
   Returns:
     The repair turn's final answer, or "" when the worker's answer stands.
@@ -1264,9 +1174,7 @@ async def verify(
     with keep_final(session):
       retry, clarification = await chat(
           session, relay, home,
-          prompts.verifier_instruction(session.instruction, summary, review_map)
-          + "\nClarify the prior review with an explicit verdict. Reconcile any "
-            "coverage numbers using distinct matches, not raw row counts.",
+          prompts.verifier_instruction(session.instruction, summary, review_map),
           cap_sec=min(120, remaining() - REPAIR_MIN_SEC),
       )
     extra = turn_summary(retry, clarification)
@@ -1300,7 +1208,7 @@ async def verify(
     )
     if fixed and remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
       after = await checks.deterministic_gate(session, time.monotonic() - started)
-      if (after.ok and 0 < len(after.defects) <= len(baseline.defects)
+      if (after.ok and 0 < len(after.hard_defects) <= len(baseline.hard_defects)
           and baseline.checked_paths <= after.checked_paths
           and budget.left > RECHECK_SEC and remaining() > FIX_MIN_SEC):
         await session.log("deliverable check after review: " + "; ".join(after.defects[:10]))
@@ -1312,14 +1220,31 @@ async def verify(
         after = (await checks.deterministic_gate(session, time.monotonic() - started)
                  if cleaned and remaining() > GATE_MIN_SEC and not session.cancelled.is_set()
                  else checks.GateOutcome())
-      if (after.ok and not after.defects and baseline.checked_paths <= after.checked_paths
+      if (after.ok and not after.hard_defects and baseline.checked_paths <= after.checked_paths
           and (after.complete or not baseline.complete)):
         # Fail closed even if the isolated reviewer cannot start.
         candidate = after
         after = checks.GateOutcome()
-        fixed, after = await recheck_repair(
-            session, relay, scratch, started, budget, candidate, fixed, report, amap)
-      elif after.ok and after.defects:
+        review_home = scratch / "recheck"
+        try:
+          prepare_home(review_home, session, relay, "verifier")
+        except OSError as exc:
+          await session.log(f"repair recheck unavailable: {type(exc).__name__}")
+          return ""
+        audit = await budget.run(
+            session, relay, review_home,
+            prompts.recheck_instruction(session.instruction, report,
+                                        "" if candidate.checked_paths else fixed.answer, amap),
+            limit=RECHECK_SEC,
+        )
+        result = checks.parse_verdict(audit.answer)[0] if audit else "UNKNOWN"
+        await session.log(f"repair recheck: {result}")
+        if result == "PASS" and remaining() > GATE_MIN_SEC and not session.cancelled.is_set():
+          final = await checks.deterministic_gate(session, time.monotonic() - started)
+          if (final.ok and not final.hard_defects and candidate.checked_paths <= final.checked_paths
+              and (final.complete or not candidate.complete)):
+            after = final
+      elif after.ok and after.hard_defects:
         await session.log("review repair left unresolved file defects")
         after = checks.GateOutcome()
   finally:

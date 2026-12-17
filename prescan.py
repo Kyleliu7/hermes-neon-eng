@@ -10,6 +10,7 @@ worker and verifier instructions. Nothing here may raise or block startup.
 from __future__ import annotations
 
 import shlex
+from pathlib import Path
 
 from typing import Any
 
@@ -17,7 +18,7 @@ SCAN_PATH = "/tmp/_prescan.py"
 MAX_CHARS = 5500
 TRUNCATED = "\n  ... (truncated)"
 
-SCAN_SCRIPT = r'''
+SCAN_SCRIPT = Path(__file__).with_name('geometry_digest.py').read_text(encoding='utf-8') + r'''
 import datetime, email.parser, email.policy, email.utils, os, re, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
 
@@ -161,6 +162,19 @@ for i, p in enumerate(walk()):
           flags.append((rel(p) + " [sheet " + s[:30] + "]", m))
 
 out = ["PROJECT INVENTORY & CHRONOLOGICAL AUTHORITY MAP (automatic pre-scan)"]
+digest = []
+for ext in (".ply", ".ifc", ".dxf", ".csv"):
+  for path in groups.get(ext, []):
+    if sum(map(len, digest)) >= 2450:
+      break
+    try:
+      info = geometry_summary(path)
+      if info:
+        digest.append(f"{rel(path)}: {info}"[:600])
+    except (OSError, ValueError, IndexError, csv.Error):
+      pass
+if digest:
+  out.append("Geometry digest:\n" + "\n".join(digest)[:2450])
 total = sum(len(v) for v in groups.values())
 out.append("Files by type (%d): " % total + ", ".join(
     "%s x%d" % (k, len(v)) for k, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))))

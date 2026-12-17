@@ -115,12 +115,7 @@ then refine it. {SPATIAL_CHECKS}
 Re-derive every anchor, entry and datum coordinate directly from the source
 drawings and specs, and write `/tmp/spec_suite.py` BEFORE finalizing the design."""
 
-REGISTER_CHECKS = """Derive the required set from primary sources before counting rows.
-Map each applicable requirement to supporting output and back. Deduplicate by
-scope and condition. Record gaps and justified exclusions separately in scratch.
-Test any stated coverage minimum against distinct supported matches. Never infer
-coverage from row count or use a partial source inventory as the denominator.
-Check for one atomic row per constraint, using the clause's
+REGISTER_CHECKS = """Check for one atomic row per constraint, using the clause's
 exact numbers and the task's wording for scope and applies-to fields. Validate
 every CSV/table cell against its schema: ID, view and code columns hold bare
 atomic identifiers with no appended narrative. For review or audit tasks, test every
@@ -135,11 +130,7 @@ from the `/tmp/spec_suite.py` assertions.
 SCOPE_STATEMENTS = """In engineering memos and reviews, explicitly state applicable boundary/negative conclusions: unaffected items/ratings,
 records/IDs absent from project files, data not used, and who solely holds approval/certification authority."""
 
-FINAL_CONSISTENCY = """Reopen saved outputs and test field types, units and cardinality against
-the requested schema. Keep single values separate from explanations. For each
-reported selection, recompute the deciding criterion over all eligible cases,
-including ties. Assert that the selected ID and value agree across outputs.
-Before packaging, verify every distinct entity/plant/zone/circuit individually passes all hard constraints; one passing entity never implies all pass.
+FINAL_CONSISTENCY = """Before packaging, verify every distinct entity/plant/zone/circuit individually passes all hard constraints; one passing entity never implies all pass.
 Cross-check every elevation, revision number, status and closing-section recommendation across the entire deliverable for self-contradiction."""
 
 FINAL_REPLY = """Make the final assistant message self-contained. Include final dispositions and
@@ -152,19 +143,6 @@ model. Re-audit governing equations, units, load combinations and factors,
 boundary and support conditions, and catalog or section tables directly against
 raw source documents until feasibility is achieved. Never accept an infeasible fallback."""
 
-AUDIT_REPORT = """For countable mandatory checks, build a scratch mapping from each
-required item to its source and matching output location. Count each required
-item at most once. Report a line REQUIRED COVERAGE: n/m with verified matches
-and the required total as integers. Never divide output row count by source row
-count. If the total is unknown, omit the ratio and explain the gap. List each unresolved discrepancy
-on its own line starting MISMATCH: with expected, actual and evidence location."""
-
-PREMISE_CHECK = """For each decisive input, check both what the source establishes and
-whether it applies to the item and state being evaluated. Verify that link
-before calculating. If the link fails, propagate the missing input through
-dependent results. Follow any fallback specified by the task. Do not substitute
-an example, previous state or similar item merely because it has a usable value."""
-
 INDEPENDENT_CHECK = """Before opening proposed answers, derive the expected result or a
 testable bound from the task and primary evidence. Record it in scratch.
 Try to falsify the most consequential assumption using a plausible alternative,
@@ -174,7 +152,6 @@ dependency. A missing prerequisite for a claimed result is a defect. A justified
 statement that the evidence is insufficient can be a correct answer."""
 
 ENGINEERING_NOTES = f"""Engineering playbook (general; the task text below always wins):
-{PREMISE_CHECK}
 Keep a short scratch list of assumptions that could change the answer. For each,
 record the evidence or uncertainty, dependent outputs and a way to test it.
 Check the highest-impact uncertainty first. Revisit dependent results after edits.
@@ -266,7 +243,6 @@ def verifier_instruction(
   return with_authority_map(f"""You are a skeptical Peer-Review Engineer with a fresh context. Another engineer
 has finished the task below. Independently verify the work; do not trust their
 summary and do not modify any deliverable.
-{PREMISE_CHECK}
 {INDEPENDENT_CHECK}
 
 1. Re-read the original task and scan every project input file (PDF, .eml
@@ -301,7 +277,6 @@ Report any required model corrections and keep the verdict at FAIL until verifie
 {GEOMETRY_AND_AUDIT}
 {SCOPE_STATEMENTS}
 {FINAL_CONSISTENCY}
-{AUDIT_REPORT}
 4. Report open HOLDs and use `VERDICT: FAIL` while any hold remains.
    Any unresolved `FAIL` line from an independent check requires `VERDICT: FAIL`.
    Never dismiss an unresolved failure as sound or minor. Give the exact
@@ -324,8 +299,6 @@ the original inputs. Check dependent results for regressions. Ignore claims of
 success and treat the report as hypotheses. Give a single VERDICT: PASS only
 when each issue is resolved or disproved and you found no regression. Otherwise
 give VERDICT: FAIL. Include concrete evidence for each conclusion.
-{PREMISE_CHECK}
-{AUDIT_REPORT}
 
 === TASK ===
 {task}
@@ -333,20 +306,6 @@ give VERDICT: FAIL. Include concrete evidence for each conclusion.
 {report}
 === ANSWER WHEN NO FILE IS AVAILABLE ===
 {answer or "(inspect saved files)"}""", amap)
-
-
-def focused_correction(task: str, report: str, amap: str) -> str:
-  return with_authority_map(f"""A recheck found a remaining mismatch. Inspect the
-current saved outputs against the original evidence. Limit edits to confirmed
-mismatches and their dependencies. Preserve valid work and skip unrelated
-optimization. Rerun the full checks and reopen affected outputs. Return a
-self-contained final answer including any limitations.
-{FINAL_CONSISTENCY}
-
-=== ORIGINAL TASK ===
-{task}
-=== REVIEW HISTORY ===
-{report}""", amap)
 
 
 def repair_from_review_instruction(
@@ -445,7 +404,6 @@ engineers solved the task below independently; each candidate's deliverables
 were moved out of the workspace into /tmp/cand_1/ and /tmp/cand_2/. The real
 output locations (/output and the working directory) are now clean and YOU must
 write the final deliverables there. Do not trust either summary.
-{PREMISE_CHECK}
 {INDEPENDENT_CHECK}
 
 1. Re-read the original task and scan every project input file (PDF, .eml,

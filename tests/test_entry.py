@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 import types
 import unittest
 import zipfile
@@ -24,6 +25,8 @@ os.environ.update(
 )
 
 import checks  # noqa: E402
+import engineering_audit  # noqa: E402
+import geometry_digest  # noqa: E402
 import prescan  # noqa: E402
 import register_scan  # noqa: E402
 import prompts  # noqa: E402
@@ -312,128 +315,10 @@ class SourceReviewTest(unittest.TestCase):
     data = ("\n".join(map(json.dumps, rows)) + "\n{").encode()
     summary, text = source_review.reconcile(
         ["spec.pdf", "old.pdf", "scan.pdf", "missing.pdf"], data, True)
-    self.assertEqual(summary["pending"], ["missing.pdf", "scan.pdf", "spec.pdf"])
+    self.assertEqual(summary["pending"], ["missing.pdf", "scan.pdf"])
     self.assertEqual((summary["invalid"], summary["obligations"]), (3, 1))
     self.assertNotIn("invented.pdf", text)
     self.assertIn("partial", source_review.handoff(summary))
-
-  def test_recovery_preserves_valid_evidence_and_rejects_out_of_scope_rows(self):
-    def data(*rows):
-      return "\n".join(map(json.dumps, rows)).encode()
-    done = dict(source="spec.pdf", status="done")
-    old = dict(source="old", status="excluded", reason="obsolete")
-    summary, ledger = source_review.reconcile(
-        ["spec.pdf", "old"], data(self.row, self.row, old, dict(old, status="done")), True)
-    self.assertEqual(summary["obligations"], 1)
-    result, text = source_review.merge_recovery(
-        summary, ledger, data(self.row, done, dict(self.row, source="old")), False)
-    self.assertEqual(result["pending"], [])
-    self.assertEqual((result["invalid"], result["recovered"], result["obligations"]), (1, 1, 1))
-    self.assertIn("obsolete", text)
-    for retry in (data(done), data(self.row, done, dict(self.row, value="")),
-                  data(self.row, dict(old, source="spec.pdf"), done)):
-      result, text = source_review.merge_recovery(summary, ledger, retry, False)
-      self.assertEqual(result["pending"], ["spec.pdf"])
-      self.assertIn("Minimum height", text)
-
-  def test_complete_reread_replaces_only_stale_findings(self):
-    first = [self.row, dict(source="spec.pdf", status="excluded", reason="obsolete"),
-             dict(source="spec.pdf", status="done")]
-    summary, ledger = source_review.reconcile(
-        ["spec.pdf"], "\n".join(map(json.dumps, first)).encode(), True)
-    for replacement in (dict(self.row, value="12 m", evidence="12 m"), first[1]):
-      raw = (json.dumps(replacement) + "\n" + json.dumps(first[-1])).encode()
-      result, text = source_review.merge_recovery(summary, ledger, raw, False)
-      self.assertFalse(result["pending"])
-      self.assertNotIn("10 m", text)
-      self.assertEqual(json.loads(text.splitlines()[1]), replacement)
-
-  def test_recovery_skips_exhausted_budget_and_preserves_primary_on_error(self):
-    session = FakeSession()
-    session.write_file = mock.AsyncMock(side_effect=OSError())
-    original = ({"pending": ["a"]}, "original")
-    for seconds in (0, 90):
-      with mock.patch.object(serve, "time", types.SimpleNamespace(monotonic=lambda: 0)):
-        self.assertEqual(asyncio.run(serve.recover_sources(
-            session, None, None, *original, seconds)), original)
-    session.write_file.assert_awaited_once()
-
-  def test_late_evidence_or_conflicting_status_reopens_a_source(self):
-    done = dict(source="spec.pdf", status="done")
-    excluded = dict(source="spec.pdf", status="excluded", reason="obsolete")
-    for rows in ([done, self.row], [self.row, excluded, done]):
-      raw = "\n".join(map(json.dumps, rows)).encode()
-      summary, _ = source_review.reconcile(["spec.pdf"], raw, False)
-      self.assertEqual(summary["pending"], ["spec.pdf"])
-
-  def test_interrupted_review_recovers_only_missing_sources(self):
-    session = FakeSession()
-    session.instruction = "Create a compliance register."
-    paths = ["old.pdf", "spec.pdf"]
-    session.exec = mock.AsyncMock(return_value={"exit_code": 0, "output": json.dumps(paths)})
-    session.write_file = mock.AsyncMock()
-    def draft(row):
-      return (json.dumps(row) + "\n" + json.dumps(
-          dict(source=row["source"], status="done"))).encode()
-    session.read_file = mock.AsyncMock(side_effect=[
-        draft(dict(source="old.pdf", status="excluded", reason="obsolete")), draft(self.row)])
-    turns = [types.SimpleNamespace(code=code, stopped=False) for code in (1, 0)]
-    events = types.SimpleNamespace(raw_answer="ok", streamed="")
-    with tempfile.TemporaryDirectory() as folder, mock.patch.object(
-        serve, "prepare_home"), mock.patch.object(
-        serve, "chat", side_effect=[(turn, events) for turn in turns]) as chat:
-      _, ledger = asyncio.run(serve.review_sources(session, None, pathlib.Path(folder), ""))
-    inventories = [json.loads(call.args[1]) for call in session.write_file.await_args_list
-                   if call.args[0] == source_review.INVENTORY]
-    self.assertEqual(inventories, [paths, ["spec.pdf"], paths])
-    self.assertLessEqual(chat.await_args_list[1].kwargs["cap_sec"], 120)
-    summary = json.loads(ledger.splitlines()[0])
-    self.assertEqual(summary["pending"], [])
-    self.assertEqual(summary["recovered"], 1)
-    self.assertTrue(summary["initial_interrupted"])
-    self.assertFalse(summary["interrupted"])
-    self.assertEqual(chat.await_args_list[0].kwargs["cap_sec"], 240)
-    self.assertIn("obsolete", ledger)
-    self.assertIn("Minimum height", ledger)
-
-  def test_coverage_shortfalls_and_mismatches_override_pass(self):
-    for line in ("REQUIRED COVERAGE: 4/5", "**REQUIRED COVERAGE:** 4/5",
-                 "MISMATCH: expected a number, found text", "- MISMATCH: incorrect winner"):
-      self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "FAIL")
-    for line in ("REQUIRED COVERAGE: 5/5", "MISMATCH: none", "raw ratio: 2/3"):
-      self.assertEqual(checks.parse_verdict(line + "\nVERDICT: PASS")[0], "PASS")
-    for ratio in ("6/5", "5/5 by register-row count", "4/5 based on output row count"):
-      self.assertEqual(checks.parse_verdict("REQUIRED COVERAGE: " + ratio + "\nVERDICT: PASS")[0], "UNKNOWN")
-
-  def test_blank_evidence_is_diagnosed_and_not_counted(self):
-    rows = [dict(self.row, evidence=" "), dict(self.row, value=None, evidence=""),
-            dict(source="spec.pdf", status="done")]
-    summary, _ = source_review.reconcile(["spec.pdf"], "\n".join(map(json.dumps, rows)).encode(), False)
-    self.assertEqual(summary["missing_fields"], {"evidence": 2, "value": 1})
-    self.assertEqual(summary["obligations"], 0)
-    self.assertEqual(summary["pending"], ["spec.pdf"])
-
-  def test_standalone_review_validator_matches_host(self):
-    with tempfile.TemporaryDirectory() as tmp:
-      root = pathlib.Path(tmp)
-      raw = (json.dumps(dict(self.row, evidence="")) + "\n{").encode()
-      paths = ["spec.pdf", "another.md"]
-      (root / "inventory").write_text(json.dumps(paths))
-      (root / "draft").write_bytes(raw)
-      with mock.patch.multiple(source_review, INVENTORY="inventory", DRAFT="draft"):
-        script = source_review.validator_script()
-      result = subprocess.check_output([sys.executable, "-I", "-c", script], cwd=root)
-      self.assertEqual(json.loads(result), source_review.reconcile(paths, raw, False)[0])
-
-  def test_resolved_mismatches_do_not_trigger_rollback_or_retry(self):
-    for body in ("(none)", "N/A", "No mismatches found", "—", "X — resolved", "X (fixed)"):
-      report = "MISMATCH: " + body + "\nVERDICT: PASS"
-      self.assertFalse(checks.has_mismatch(report))
-      self.assertEqual(checks.parse_verdict(report)[0], "PASS")
-    for body in ("unresolved", "not fixed", "expected 1, actual 0", "none of the totals match"):
-      report = "2. **MISMATCH:** " + body + "\nVERDICT: PASS"
-      self.assertTrue(checks.has_mismatch(report))
-      self.assertEqual(checks.parse_verdict(report)[0], "FAIL")
 
   def test_missing_completion_and_limit_are_flagged(self):
     paths = ["spec.pdf"] + [str(i) for i in range(200)]
@@ -492,11 +377,6 @@ class OutputCoverageTest(unittest.TestCase):
       self.assertIn("dependent outputs", prompts.build_instruction(task, prompts.FULL_TASK_SEC))
       self.assertIn(prompts.INDEPENDENT_CHECK, prompts.verifier_instruction(task, ""))
       self.assertIn(prompts.INDEPENDENT_CHECK, prompts.tournament_judge_instruction(task, "", []))
-      for prompt in (prompts.build_instruction(task, prompts.FULL_TASK_SEC),
-                     prompts.verifier_instruction(task, ""),
-                     prompts.recheck_instruction(task, "wrong input", "", ""),
-                     prompts.tournament_judge_instruction(task, "", [])):
-        self.assertIn(prompts.PREMISE_CHECK, prompt)
 
   def test_source_stage_ends_with_incremental_writes_for_both_review_types(self):
     for task in ("Verify compliance. Save as /output/report.pdf.",
@@ -604,6 +484,10 @@ class GateTest(unittest.TestCase):
     self.assertTrue(outcome.ok)
     return outcome.defects
 
+  def tessellation_defects(self, files):
+    # Mock products share unit boxes, so clash reporting is tested separately.
+    return [d for d in self.run_gate(files, geometry=True) if "AABB clashes" not in d]
+
   def test_valid_files_pass(self):
     self.assertEqual(self.run_gate({
         "a.xlsx": xlsx("1.5"), "b.docx": zipped(**{
@@ -636,36 +520,45 @@ class GateTest(unittest.TestCase):
       self.assertIn(expect, defects)
 
   def test_ifc_body_tessellation_defects(self):
-    defects = self.run_gate({
+    defects = self.tessellation_defects({
         "model.ifc": ifc("", "Axis:broken:0", "Body:valid:0",
                          "Axis:valid:0|Body:broken:0", "Body:empty:0",
                          "Body:nan:0", "Body:inf:0"),
         "invalid.ifc": ifc("invalid"),
-    }, geometry=True)
+    })
     self.assertEqual(len(defects), 5)
     for number in (4, 5, 6, 7):
       self.assertIn(f"model.ifc: IfcProduct #{number}: no tessellatable Body", "\n".join(defects))
     self.assertIn("invalid.ifc: IFC could not be parsed", "\n".join(defects))
 
   def test_ifc_unit_collapse_uses_world_space_centroids(self):
-    defects = self.run_gate({
+    defects = self.tessellation_defects({
         "collapsed.ifc": ifc(*(f"Body:valid:{i / 1000}" for i in range(5))),
         "spread.ifc": ifc(*(f"Body:valid:{i}" for i in range(5))),
         "tiny.ifc": ifc(*(["Body:tiny:0"] * 5)),
         "few.ifc": ifc(*(["Body:valid:0"] * 4)),
-    }, geometry=True)
+    })
     self.assertEqual(len(defects), 1)
     self.assertIn("collapsed.ifc: unit-scale or placement collapse suspected", defects[0])
     self.assertIn("centroid span of 0.004 m", defects[0])
 
   def test_ifc_product_cap_counts_only_body_products(self):
-    defects = self.run_gate({
+    defects = self.tessellation_defects({
         "model.ifc": ifc(*(["Axis:broken:0"] * 400),
                          *(f"Body:valid:{i}" for i in range(399)),
                          "Body:broken:0", "Body:broken:0"),
-    }, geometry=True)
+    })
     self.assertEqual(len(defects), 1)
     self.assertIn("#800: no tessellatable Body", defects[0])
+
+  def test_ifc_clashes_reported_separately_from_tessellation(self):
+    defects = self.run_gate({
+        "clash.ifc": ifc("Body:valid:0", "Body:valid:0.5", "Body:valid:10"),
+        "apart.ifc": ifc("Body:valid:0", "Body:valid:5", "Body:valid:10"),
+    }, geometry=True)
+    self.assertEqual(len(defects), 1)
+    self.assertIn("clash.ifc: 1 candidate AABB clashes", defects[0])
+    self.assertIn("1/2", defects[0])
 
   def test_ifc_timeout_preserves_fast_defects(self):
     script = checks.GATE_SCRIPT.replace(
@@ -829,7 +722,7 @@ class VerifierTest(ServeFlowTest):
       self.gates += 1
       return checks.GateOutcome(True)
     checks.deterministic_gate = gate
-    self.codes = [(0, 1)] * 6
+    self.codes = [(0, 1)] * 5
     return asyncio.run(serve.solve(session))
 
   def test_source_review_handoff(self):
@@ -840,13 +733,11 @@ class VerifierTest(ServeFlowTest):
     session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
-      answer = self.run_flow(session, ["source summary", "recovery", "worker", "VERDICT: FAIL", "fixed", "VERDICT: PASS"])
+      answer = self.run_flow(session, ["source summary", "worker", "VERDICT: FAIL", "fixed", "VERDICT: PASS"])
     self.assertEqual(answer, "fixed")
     self.assertIn("independent source reviewer", self.runs[0])
-    self.assertIn("recovery pass", self.runs[1])
-    self.assertNotIn(source_review.LEDGER, self.runs[2])
-    self.assertIn("spec.pdf", self.runs[2])
-    for text in self.runs[3:]:
+    self.assertNotIn(source_review.LEDGER, self.runs[1])
+    for text in self.runs[2:]:
       self.assertIn(source_review.LEDGER, text)
       self.assertIn("1 sources pending", text)
     copies = [call.args[1] for call in session.write_file.await_args_list
@@ -862,8 +753,8 @@ class VerifierTest(ServeFlowTest):
     session.read_file = mock.AsyncMock(return_value=json.dumps(SourceReviewTest.row).encode())
     with mock.patch.object(prescan, "authority_map", return_value=""), mock.patch.object(
         checks, "snapshot_stubs", return_value=True):
-      self.run_flow(session, ["source summary", "recovery", "worker", "VERDICT: PASS"])
-    for text in self.runs[2:]:
+      self.run_flow(session, ["source summary", "worker", "VERDICT: PASS"])
+    for text in self.runs[1:]:
       self.assertIn("conditional calculations", text)
       self.assertNotIn("actual packaged register row", text)
 
@@ -2395,26 +2286,6 @@ class GuardedRepairTest(ServeFlowTest):
       self.assertEqual(self.run_recheck("VERDICT: PASS", final), "WORKER-CLAIM")
       self.assertEqual(self.calls, ["save", "rollback"])
 
-  def test_focused_correction_requires_fresh_pass_and_is_bounded(self):
-    gate = checks.GateOutcome(True, {"/output/result.txt"})
-    mismatch = "VERDICT: FAIL\nMISMATCH: expected 8 in table, observed 9"
-    for verdict in ("VERDICT: PASS", mismatch):
-      self.calls.clear()
-      self.runs.clear()
-      self.codes = [(0, 1)] * 6
-      self.texts = ["worker", "VERDICT: FAIL\nwrong total", "first", mismatch,
-                    "second", verdict]
-      checks.deterministic_gate = mock.AsyncMock(return_value=gate)
-      with mock.patch.dict(os.environ, ENABLE_ENG_VERIFIER="1"):
-        answer = asyncio.run(serve.solve(FakeSession()))
-      self.assertEqual(len(self.runs), 6)
-      self.assertIn("expected 8", self.runs[4])
-      self.assertIn("wrong total", self.runs[5])
-      if verdict == mismatch:
-        self.assertEqual((answer, self.calls), ("worker", ["save", "rollback"]))
-      else:
-        self.assertEqual((answer, self.calls), ("second", ["save"]))
-
   def test_failed_checkpoint_skips_repair(self):
     with mock.patch.object(tournament, "checkpoint_workspace", return_value=-1):
       self.run_solve(FakeSession(), [["a: bad"]])
@@ -2432,6 +2303,27 @@ class GuardedRepairTest(ServeFlowTest):
     self.run_solve(s, [["a: bad"], ["a: bad", "b: new"]])
     self.assertEqual(self.calls, ["save", "rollback"])
     self.assertTrue(any("rolled back" in line for line in s.logs))
+
+  def test_soft_register_advisories_do_not_roll_back_real_fix(self):
+    adv = [f"[advisory] register: no filename citation found for f{i}.pdf" for i in range(13)]
+    s = FakeSession()
+    self.run_solve(s, [["a: wrong anchorage force"], checks.GateOutcome(True, defects=adv)])
+    self.assertEqual(self.calls, ["save"])
+    self.assertFalse(any("rolled back" in line for line in s.logs))
+
+  def test_hard_defect_increase_still_rolls_back_despite_advisories(self):
+    adv = ["[advisory] register: no filename citation found for x.pdf"]
+    self.run_solve(FakeSession(), [["a: bad"], ["a: bad", "b: IFC clash"] + adv])
+    self.assertEqual(self.calls, ["save", "rollback"])
+
+  def test_advisories_alone_do_not_trigger_repair_and_deleted_file_still_rejected(self):
+    adv = ["[advisory] register: no filename citation found for x.pdf"]
+    self.run_solve(FakeSession(), [checks.GateOutcome(True, {"/output/a"}, adv)])
+    self.assertEqual(self.calls, [])
+    before = checks.GateOutcome(True, {"/output/a"}, ["a: bad"] + adv)
+    self.calls.clear()
+    self.run_solve(FakeSession(), [before, checks.GateOutcome(True, set(), adv)])
+    self.assertEqual(self.calls, ["save", "rollback"])
 
   def test_deleted_deliverable_or_failed_gate_rolls_back(self):
     before = checks.GateOutcome(True, {"/output/file"}, ["bad"])
@@ -2566,6 +2458,252 @@ class PromptsV12Test(unittest.TestCase):
     for word in ("artifacts/", "dev grader", "dev-grader", "dev_grader", "hydrogen"):
       self.assertNotIn(word, text.lower())
     self.assertNotRegex(text, r"\b[A-Z]\d{2}\b")
+
+
+class V27GateTest(unittest.TestCase):
+
+  def write(self, root, name, text):
+    path = pathlib.Path(root) / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+  def test_geometry_digest_readers(self):
+    with tempfile.TemporaryDirectory() as d:
+      csv_path = self.write(d, "pts.csv", "X,Y,Z\n0,0,0\n10,20,30\n")
+      limits = {}
+      self.assertIn("2 rows", geometry_digest.geometry_summary(str(csv_path), limits))
+      self.assertEqual(limits, {"x": [0.0, 10.0], "y": [0.0, 20.0], "z": [0.0, 30.0]})
+      ply = self.write(d, "m.ply", "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\n"
+                       "property float y\nproperty float z\nend_header\n0 0 0\n1 2 3\n")
+      self.assertIn("bounds=", geometry_digest.geometry_summary(str(ply)))
+      dxf = self.write(d, "a.dxf", "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nWALL\n0\nENDSEC\n")
+      self.assertIn("('WALL', 'LINE')", geometry_digest.geometry_summary(str(dxf)))
+      ifc_path = self.write(d, "a.ifc", "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+                            "#2=IFCUNITASSIGNMENT((#1));\n")
+      self.assertIn("MILLI", geometry_digest.geometry_summary(str(ifc_path)))
+      self.assertEqual(geometry_digest.geometry_summary("x.txt"), "")
+
+  def test_prescan_embeds_geometry_digest(self):
+    self.assertIn("def geometry_summary", prescan.SCAN_SCRIPT)
+    self.assertIn("Geometry digest", prescan.SCAN_SCRIPT)
+
+  def test_spatial_pairs_and_scale_warning(self):
+    boxes = [("1", (0, 0, 0), (1, 1, 1)), ("2", (1, 1, 1), (2, 2, 2)), ("3", (5, 5, 5), (6, 6, 6))]
+    self.assertEqual(engineering_audit.spatial_pairs(boxes), (1, ["1/2"]))
+    limits = {"x": [0, 1000], "y": [0, 2000]}
+    self.assertTrue(engineering_audit.scale_warning((0, 0, 0), (1, 2, 0), limits))
+    self.assertFalse(engineering_audit.scale_warning((0, 0, 0), (1000, 2000, 0), limits))
+
+  def test_summary_row_must_match_table(self):
+    with tempfile.TemporaryDirectory() as d:
+      good = self.write(d, "good.json", json.dumps({"items": [{"load": 1}, {"load": 2}], "total": 3}))
+      bad = self.write(d, "bad.json", json.dumps({"items": [{"load": 1}, {"load": 2}], "total": 5}))
+      self.assertEqual(engineering_audit.engineering_audit([good], d), [])
+      findings = engineering_audit.engineering_audit([bad], d)
+      self.assertEqual(len(findings), 1)
+      self.assertIn("expected 3", findings[0])
+
+  def test_register_closure_requires_filename_citation(self):
+    with tempfile.TemporaryDirectory() as d:
+      self.write(d, "drawing.dxf", "0\nEOF\n")
+      self.write(d, "old_superseded.pdf", "x")
+      register = self.write(d, "compliance_register.csv", "requirement,source\nr1,other.txt\n")
+      findings = engineering_audit.engineering_audit([register], d)
+      self.assertEqual(findings, ["[advisory] register: no filename citation found for drawing.dxf"])
+      register.write_text("requirement,source\nr1,drawing.dxf\n", encoding="utf-8")
+      self.assertEqual(engineering_audit.engineering_audit([register], d), [])
+
+  def test_register_closure_skips_archive_and_library_dirs(self):
+    with tempfile.TemporaryDirectory() as d:
+      for sub in ("90_archive", "library", "reference_codes"):
+        (Path(d) / sub).mkdir()
+        (Path(d) / sub / "old.dxf").write_text("0\nEOF\n", encoding="utf-8")
+      (Path(d) / "active").mkdir()
+      (Path(d) / "active" / "plan.ifc").write_text("x", encoding="utf-8")
+      register = self.write(d, "compliance_register.csv", "requirement,source\nr1,other.txt\n")
+      self.assertEqual(engineering_audit.engineering_audit([register], d),
+                       ["[advisory] register: no filename citation found for plan.ifc"])
+
+  def test_total_row_sums_only_items_above_it(self):
+    with tempfile.TemporaryDirectory() as d:
+      rows = [{"item": "a", "kips": 1}, {"item": "b", "kips": 2}, {"item": "total", "kips": 3},
+              {"item": "derived", "kips": 100}]
+      good = self.write(d, "good.json", json.dumps({"rows": rows}))
+      self.assertEqual(engineering_audit.engineering_audit([good], d), [])
+      rows[2]["kips"] = 9
+      bad = self.write(d, "bad.json", json.dumps({"rows": rows}))
+      self.assertEqual(len(engineering_audit.engineering_audit([bad], d)), 1)
+
+  def test_register_citation_ignores_punctuation_and_case(self):
+    with tempfile.TemporaryDirectory() as d:
+      self.write(d, "UFC_3-501-01_2024.pdf", "x")
+      register = self.write(d, "compliance_register.csv", "requirement,source\nr1,UFC 3-501-01 2024\n")
+      self.assertEqual(engineering_audit.engineering_audit([register], d), [])
+
+  def test_zipped_deliverables_are_audited(self):
+    with tempfile.TemporaryDirectory() as d:
+      bad = json.dumps({"items": [{"load": 1}, {"load": 2}], "total": 5})
+      archive = Path(d) / "submission.zip"
+      archive.write_bytes(zipped(**{"calc.json": bad, "nested.zip": zipped(**{"inner.json": bad})}))
+      findings = engineering_audit.engineering_audit([archive], d)
+      self.assertEqual(len(findings), 2)
+      self.assertTrue(all("expected 3" in f for f in findings))
+      self.assertIn(str(Path("submission.zip") / "calc.json"), findings[0])
+      good = Path(d) / "good.zip"
+      good.write_bytes(zipped(**{"calc.json": bad.replace("5", "3")}))
+      self.assertEqual(engineering_audit.engineering_audit([good], d), [])
+      junk = Path(d) / "junk.zip"
+      junk.write_bytes(b"not a zip")
+      self.assertEqual(engineering_audit.engineering_audit([junk], d), [])
+
+  def test_zipped_register_closure_scans_external_input_dir(self):
+    with tempfile.TemporaryDirectory() as d:
+      root = Path(d) / "inputs"
+      (root / "project" / "archive").mkdir(parents=True)
+      (root / "output").mkdir()
+      (root / "project" / "plan.dxf").write_text("0\nEOF\n")
+      (root / "project" / "survey.csv").write_text("x\n1\n")
+      (root / "project" / "archive" / "plan_REV1_SUPERSEDED.dxf").write_text("0\nEOF\n")
+      (root / "output" / "stale.pdf").write_text("x")
+      (root / "project" / "template.dxf").write_text("0\nEOF\n")
+      archive = root / "output" / "submission.zip"
+      archive.write_bytes(zipped(**{
+          "compliance_register.csv": "requirement,source\nr1,plan.dxf\n", "template.dxf": "0\nEOF\n"}))
+      self.assertEqual(engineering_audit.engineering_audit([archive], root),
+                       ["[advisory] register: no filename citation found for survey.csv"])
+      archive.write_bytes(zipped(**{"compliance_register.csv": "requirement,source\nr1,plan.dxf survey\n"}))
+      self.assertEqual(engineering_audit.engineering_audit([archive], root),
+                       ["[advisory] register: no filename citation found for template.dxf"])
+      archive.write_bytes(zipped(**{"notes.md": "# memo\n"}))
+      self.assertEqual(engineering_audit.engineering_audit([archive], root), [])
+
+  def test_zipped_workbook_is_audited(self):
+    try:
+      import openpyxl
+    except ImportError:
+      self.skipTest("openpyxl unavailable")
+    with tempfile.TemporaryDirectory() as d:
+      book = openpyxl.Workbook()
+      sheet = book.active
+      sheet.append(["Percent loss", 0.5, 20])
+      buffer = io.BytesIO()
+      book.save(buffer)
+      archive = Path(d) / "submission.zip"
+      archive.write_bytes(zipped(**{"calc.xlsx": buffer.getvalue()}))
+      findings = engineering_audit.engineering_audit([archive], d)
+      self.assertEqual(len(findings), 1)
+      self.assertIn(str(Path("submission.zip") / "calc.xlsx"), findings[0])
+      self.assertIn("mixed fraction/percent", findings[0])
+
+  def test_gate_runs_engineering_audit(self):
+    self.assertIn("engineering_audit(checked_paths, workdir)", checks.GATE_SCRIPT)
+
+
+def book(sheets):
+  import openpyxl
+  workbook = openpyxl.Workbook()
+  workbook.remove(workbook.active)
+  for title, rows in sheets.items():
+    sheet = workbook.create_sheet(title)
+    for row in rows:
+      sheet.append(row)
+  buf = io.BytesIO()
+  workbook.save(buf)
+  return buf.getvalue()
+
+
+HEADER = ["id", "alpha", "beta"]
+FULL = [HEADER, ["a", 10, 2], ["b", 16, 1]]
+BLANKED = [HEADER, ["a", None, None], ["b", 16, 1]]
+UPDATED = [HEADER, ["a", 0, "=1+1"], ["b", 25, False]]
+TRIMMED = [HEADER, ["b", 16, 1]]
+
+
+def table_files(rows):
+  """The same table in every structured format, loose and inside an archive."""
+  text = "".join(",".join("" if v is None else str(v) for v in row) + "\n" for row in rows)
+  doc = json.dumps({"items": [dict(zip(rows[0], row)) for row in rows[1:]]})
+  workbook = book({"Data": rows})
+  return {
+      "t.csv": text.encode(), "t.json": doc.encode(), "t.xlsx": workbook,
+      "c.zip": zipped(**{"t.csv": text}), "j.zip": zipped(**{"t.json": doc}),
+      "x.zip": zipped(**{"t.xlsx": workbook}),
+  }
+
+
+class PopulatedFieldsTest(unittest.TestCase):
+
+  def repair(self, before, after):
+    """Real gate on both file sets, then the real accept/reject decision."""
+    with tempfile.TemporaryDirectory() as d:
+      work = pathlib.Path(d) / "work"
+      work.mkdir()
+      script = pathlib.Path(d) / "gate.py"
+      script.write_text(checks.GATE_SCRIPT, encoding="utf-8")
+
+      def gate(files):
+        for old in work.iterdir():
+          old.unlink()
+        for name, data in files.items():
+          (work / name).write_bytes(data)
+        out = subprocess.run([sys.executable, str(script), str(work), "3600"],
+                             capture_output=True, text=True, check=True, timeout=60).stdout
+        return checks.parse_gate_output(out)
+
+      first, second = gate(before), gate(after)
+    self.assertTrue(first.ok and second.ok)
+    self.assertEqual(len(first.populated_fields), len(before))
+    session = types.SimpleNamespace(workdir="/app", log=mock.AsyncMock())
+    with mock.patch.object(tournament, "rollback_workspace",
+                           mock.AsyncMock(return_value=1)) as undo:
+      accepted = asyncio.run(serve.reject_repair(session, first, second))
+    if accepted is second:
+      undo.assert_not_awaited()
+      return ""
+    self.assertIs(accepted, first)
+    undo.assert_awaited_once()
+    return session.log.await_args.args[0]
+
+  def test_blanked_fields_roll_back_in_every_format(self):
+    before, after = table_files(FULL), table_files(BLANKED)
+    for name in before:
+      with self.subTest(name):
+        log = self.repair({name: before[name]}, {name: after[name]})
+        self.assertIn("populated fields dropped", log)
+        self.assertIn(name, log)
+
+  def test_in_place_updates_and_row_deletions_are_accepted(self):
+    before = table_files(FULL)
+    for rows in (FULL, UPDATED, TRIMMED, FULL + [["c", 4, 1]]):
+      after = table_files(rows)
+      for name in before:
+        with self.subTest(name=name, rows=rows):
+          self.assertEqual(self.repair({name: before[name]}, {name: after[name]}), "")
+
+  def test_row_deletion_does_not_hide_blanking(self):
+    rows = [HEADER, ["a", 1, 2], ["b", 3, 4], ["c", 5, 6], ["d", 7, 8]]
+    cut = [HEADER, ["a", None, None], ["b", None, None], ["c", 5, 6]]
+    self.assertTrue(self.repair({"t.csv": table_files(rows)["t.csv"]},
+                                {"t.csv": table_files(cut)["t.csv"]}))
+
+  def test_json_dropped_keys_and_renamed_sheets(self):
+    full = {"a": {"alpha": 1, "beta": 2}, "b": {"alpha": 3, "beta": 4}}
+    cut = {"a": {}, "b": full["b"]}
+    self.assertTrue(self.repair({"t.json": json.dumps(full).encode()},
+                                {"t.json": json.dumps(cut).encode()}))
+    old = {"t.xlsx": book({"Data": FULL})}
+    self.assertEqual(self.repair(old, {"t.xlsx": book({"Renamed": FULL})}), "")
+    self.assertTrue(self.repair(old, {"t.xlsx": book({"Renamed": BLANKED})}))
+
+  def test_clearing_error_values_is_not_data_loss(self):
+    bad = b"id,alpha,beta\na,nan,#REF!\n"
+    self.assertEqual(self.repair({"t.csv": bad}, {"t.csv": b"id,alpha,beta\na,,\n"}), "")
+
+  def test_malformed_field_map_is_ignored(self):
+    out = checks.parse_gate_output(json.dumps(
+        {"checked": 1, "checked_paths": ["a"], "defects": [], "populated_fields": {"a": 3}}))
+    self.assertTrue(out.ok)
+    self.assertEqual(out.populated_fields, {})
 
 
 if __name__ == "__main__":

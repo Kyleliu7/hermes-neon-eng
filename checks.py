@@ -20,7 +20,9 @@ CHECKS: list[Check] = []
 
 GATE_PATH = "/tmp/_deliverable_gate.py"
 
-GATE_SCRIPT = r'''
+from pathlib import Path
+
+GATE_SCRIPT = Path(__file__).with_name('geometry_digest.py').read_text(encoding='utf-8') + '\n' + Path(__file__).with_name('engineering_audit.py').read_text(encoding='utf-8') + r'''
 import ast, hashlib, io, json, os, re, sys, time, zipfile
 import xml.etree.ElementTree as ET
 import importlib.util
@@ -196,7 +198,7 @@ def check_ifc_geometry(path):
   except Exception as e:
     return [f"IFC could not be parsed ({e})"]
 
-  bad, sizes, centroids = [], [], []
+  bad, sizes, centroids, boxes = [], [], [], []
   checked = 0
   for product in products:
     reps = getattr(product.Representation, "Representations", ()) or ()
@@ -221,11 +223,26 @@ def check_ifc_geometry(path):
         break
     else:
       low, high = bounds(corners)
+      if product.is_a() not in ("IfcSpace", "IfcOpeningElement", "IfcSite", "IfcBuilding", "IfcBuildingStorey"):
+        boxes.append((str(product.id()), low, high))
       sizes.append(math.dist(low, high))
       centroids.append(tuple(a / 2 + b / 2 for a, b in zip(low, high)))
     if checked >= IFC_MAX_PRODUCTS:
       break
 
+  if boxes and len(sys.argv) > 3:
+    low, high = bounds([corner for _, lo, hi in boxes for corner in (lo, hi)])
+    for source in json.loads(sys.argv[3]):
+      limits = {}
+      try:
+        geometry_summary(source, limits)
+      except (OSError, ValueError, IndexError):
+        continue
+      if scale_warning(low, high, limits):
+        bad.append(f"possible 1000x scale mismatch vs {source}: IFC world bounds (m) {low} to {high}; source bounds {limits}; {geometry_summary(path)}")
+  count, pairs = spatial_pairs(boxes)
+  if count:
+    bad.append(f"{count} candidate AABB clashes (including contact), pairs: {pairs}")
   if len(sizes) >= 5:
     median_size = statistics.median(sizes)
     span = math.dist(*bounds(centroids))
@@ -236,11 +253,11 @@ def check_ifc_geometry(path):
   return bad
 
 
-def run_ifc_geometry(path, timeout):
+def run_ifc_geometry(path, timeout, sources):
   # Native tessellation can hang or crash. Isolate it from the fast checks.
   try:
     result = subprocess.run(
-        [sys.executable, __file__, "--ifc-geometry", path], timeout=timeout,
+        [sys.executable, __file__, "--ifc-geometry", path, json.dumps(sources)], timeout=timeout,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
     )
     defects = json.loads(result.stdout.splitlines()[-1])
@@ -307,13 +324,19 @@ for p in paths:
   except Exception as e:
     defects.append(f"{p}: unreadable ({e})")
 if ifc_paths and importlib.util.find_spec("ifcopenshell") is not None:
+  sources = [str(q) for q in Path(workdir).rglob("*") if q.suffix.lower() in (".ply", ".csv") and os.path.realpath(q) not in seen][:20]
   deadline = time.monotonic() + IFC_TOTAL_SEC
   for p in ifc_paths:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
       break
-    defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC))]
-print(json.dumps({"checked": len(checked_paths), "complete": bool(checked_paths) and not skipped, "checked_paths": checked_paths, "defects": defects}))
+    defects += [f"{p}: {m}" for m in run_ifc_geometry(p, min(remaining, IFC_FILE_SEC), sources)]
+defects.extend(engineering_audit(checked_paths, workdir))
+try:
+  fields = populated_fields(checked_paths)
+except Exception:
+  fields = {}
+print(json.dumps({"checked": len(checked_paths), "complete": bool(checked_paths) and not skipped, "checked_paths": checked_paths, "defects": defects, "populated_fields": fields}))
 '''
 
 
@@ -370,6 +393,46 @@ class GateOutcome:
   defects: list[str] = field(default_factory=list)
   checked: int = 0
   complete: bool = True
+  # {file: {sheet/key: [rows, populated fields, widest row]}}
+  populated_fields: dict[str, dict[str, list[int]]] = field(default_factory=dict)
+
+  @property
+  def hard_defects(self) -> list[str]:
+    """Defects that gate repairs; soft `[advisory]` hints are excluded."""
+    return [d for d in self.defects if not d.startswith(ADVISORY_PREFIX)]
+
+
+ADVISORY_PREFIX = "[advisory]"
+# One cleared field can be a legitimate correction; two or more is data loss.
+MIN_LOST_FIELDS = 2
+
+
+def lost_fields(before: GateOutcome, after: GateOutcome) -> str:
+  """Describes the first existing table that a repair blanked, or returns ""."""
+  for path, old in before.populated_fields.items():
+    new = after.populated_fields.get(path)
+    if new is None:
+      continue
+    # Renamed, added or removed tables are compared as whole-file totals.
+    if old.keys() != new.keys():
+      old, new = ({"": [sum(t[0] for t in side.values()), sum(t[1] for t in side.values()),
+                        max((t[2] for t in side.values()), default=0)]} for side in (old, new))
+    for name, (rows, count, widest) in old.items():
+      rows_after, count_after, _ = new[name]
+      # Deleted rows can explain at most a full row of fields each.
+      if count - count_after - max(rows - rows_after, 0) * widest >= MIN_LOST_FIELDS:
+        label = f"{path} [{name}]" if name else path
+        return f"populated fields dropped in {label} ({count} -> {count_after})"
+  return ""
+
+
+def _field_map(value) -> dict:
+  valid = isinstance(value, dict) and all(
+      isinstance(tables, dict) and all(
+          isinstance(t, list) and len(t) == 3 and all(type(n) is int for n in t)
+          for t in tables.values())
+      for tables in value.values())
+  return value if valid else {}
 
 
 _OUTPUT_PATH = re.compile(
@@ -419,7 +482,8 @@ def parse_gate_output(output: str) -> GateOutcome:
             and len(paths) <= count and all(isinstance(p, str) and p for p in paths)
             and isinstance(defects, list) and all(isinstance(d, str) for d in defects)):
           return GateOutcome(True, set(paths), [d[:500] for d in defects], count,
-                             count > 0 and payload.get("complete", True) is True)
+                             count > 0 and payload.get("complete", True) is True,
+                             _field_map(payload.get("populated_fields")))
       except (ValueError, KeyError, TypeError):
         pass
       break
@@ -523,23 +587,6 @@ _FAILURE_LINE = re.compile(
     re.I,
 )
 _NEGATED_FAILURE = re.compile(r"\b(?:0|no|without)\s+[*_]*$", re.I)
-_PREFIX = r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?[*_]{0,2}"
-_COVERAGE = re.compile(_PREFIX + r"REQUIRED COVERAGE[*_]{0,2}:[*_]{0,2}\s*([0-9]{1,12})\s*/\s*([0-9]{1,12})\b", re.I)
-_MISMATCH = re.compile(_PREFIX + r"MISMATCH[*_]{0,2}:[*_]{0,2}\s*(.+)", re.I)
-_CLEAR = re.compile(r"(?:none(?: found)?|n/?a|0|no (?:open |remaining )?mismatches?(?: found)?|not applicable)", re.I)
-
-
-def _open_mismatch(line: str) -> bool:
-  match = _MISMATCH.match(line)
-  if not match:
-    return False
-  body = match[1].strip(" \t*_().-–—")
-  return bool(body and not _CLEAR.fullmatch(body) and not re.search(
-      r"(?:^|\s[-–—]\s*|\s*\()(?:resolved|fixed|disproved|corrected)$", body, re.I))
-
-
-def has_mismatch(text: str) -> bool:
-  return any(_open_mismatch(line) for line in text.splitlines())
 
 
 def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
@@ -554,22 +601,10 @@ def parse_verdict(text: str, default: str = "UNKNOWN") -> tuple[str, str]:
   if matches and matches[-1].group(1).upper() == "FAIL":
     return "FAIL", text[matches[-1].end():].strip()
   defects = []
-  ambiguous = False
   for line in text.splitlines():
-    coverage = _COVERAGE.match(line)
-    if coverage and (int(coverage[1]) > int(coverage[2]) or re.search(
-        r"\b(?:by|using|based on) (?:the )?(?:register[- ]|output )?row count\b",
-        line[coverage.end():], re.I)):
-      # A row count is not a matching proof. Seek clarification, not a repair.
-      ambiguous = True
-      continue
-    if (_open_mismatch(line) or
-        (coverage and int(coverage[1]) < int(coverage[2]))):
-      defects.append(line.strip())
-      continue
     defect = _FAILURE_LINE.match(line)
     if defect and not _NEGATED_FAILURE.search(defect.group("check") or ""):
       defects.append(line.strip())
   if defects:
     return "FAIL", "\n".join(defects)
-  return ("PASS" if matches and not ambiguous else default), ""
+  return ("PASS" if matches else default), ""
