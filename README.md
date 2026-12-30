@@ -139,7 +139,7 @@ handled by `taskbridge.py`.
   from the `${TASK_MODEL_API_KEY}` environment reference. Set `ENABLE_VISION_MCP=0` to disable the tool or
   `VISION_NATIVE_IMAGE=1` to include the image block in successful responses.
 - **Turn caps:** each stage gets its own `agent.max_turns`: worker/candidates/judge 220
-  (`MAX_TURNS_WORKER`), verifier and triage 30 (`MAX_TURNS_VERIFIER`), repair 120 (`MAX_TURNS_REPAIR`).
+  (`MAX_TURNS_WORKER`), verifier and triage 50 (`MAX_TURNS_VERIFIER`), repair 120 (`MAX_TURNS_REPAIR`).
 - **Unchanged-stub gate:** on full tasks the `.py` files shipped with the task are hashed at start; the gate
   flags `solution.py` (or any `.py` in `/output`) that is byte-identical to its shipped stub or only raises
   `NotImplementedError`/`SystemExit`.
